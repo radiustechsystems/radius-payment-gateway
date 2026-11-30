@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
-use http::header::{HeaderName, HeaderValue, SET_COOKIE};
+use http::header::{HeaderName, HeaderValue, SET_COOKIE, WWW_AUTHENTICATE};
 use http::{Request, StatusCode};
+use policy::Compiled;
 use policy::eval::{Decision, Outcome};
 use tracing::Instrument;
 
@@ -160,7 +161,7 @@ impl Gate {
             }
             Outcome::Deny { status, code } => {
                 span.record("decision", format!("deny:{code}").as_str());
-                denied(*status, code, &decision)
+                denied(*status, code, &decision, compiled)
             }
             Outcome::PaymentRequired {
                 description,
@@ -218,17 +219,40 @@ pub fn with_headers(mut response: Response, decision: &Decision) -> Response {
     response
 }
 
-fn denied(status: u16, code: &str, decision: &Decision) -> Response {
+fn denied(status: u16, code: &str, decision: &Decision, compiled: &Compiled) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
     let message = match code {
         "rate_limited" => "rate limit exceeded".to_owned(),
+        "key_required" => "this request needs an API key".to_owned(),
         "no_matching_rule" => "no policy rule matches this request".to_owned(),
         _ => match &decision.rule {
             Some(rule) => format!("denied by policy rule {rule:?}"),
             None => "denied by policy".to_owned(),
         },
     };
-    with_headers(error_response(status, code, &message), decision)
+    let mut response = with_headers(error_response(status, code, &message), decision);
+    // The policy's `_key_required` rules: say which scheme the key goes with (standard, 4.6).
+    if code == "key_required"
+        && let Some(challenge) = challenge(compiled, None)
+    {
+        response.headers_mut().insert(WWW_AUTHENTICATE, challenge);
+    }
+    response
+}
+
+/// A `WWW-Authenticate` challenge for the policy's credential scheme (`Bearer`, with an
+/// `error` parameter when given), or none for a policy without one.
+pub fn challenge(compiled: &Compiled, error: Option<&str>) -> Option<HeaderValue> {
+    let scheme = compiled.defaults.caller.as_ref()?.scheme.as_deref()?;
+    let mut name = scheme.to_owned();
+    if let Some(first) = name.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    let value = match error {
+        Some(error) => format!("{name} error=\"{error}\""),
+        None => name,
+    };
+    HeaderValue::from_str(&value).ok()
 }
 
 pub fn upstream_failed(error: UpstreamError) -> Response {

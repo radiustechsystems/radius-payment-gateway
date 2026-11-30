@@ -48,6 +48,10 @@ struct Transport {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Expected {
+    /// What `defaults.caller` reads from `transport.headers`: the credential the gate hands its
+    /// identify hook, or null for none.
+    #[serde(default, deserialize_with = "present")]
+    credential: Option<Value>,
     #[serde(default)]
     counted: Option<Value>,
     decision: Value,
@@ -59,6 +63,16 @@ fn run(file: &File, case: &Case) -> Result<(), String> {
         return compare("decision", &json!(decision), &case.expected.decision);
     };
     let mut request = case.request.clone();
+    if let Some(expected) = &case.expected.credential {
+        let transport = case
+            .transport
+            .as_ref()
+            .ok_or("expected.credential needs a transport")?;
+        let found = eval::credential(policy, |name| {
+            transport.headers.get(name).map(String::as_str)
+        });
+        compare("credential", &json!(found), expected)?;
+    }
     if let Some(transport) = &case.transport {
         request.client_ip = eval::client_ip(
             policy,
@@ -181,4 +195,9 @@ fn decisions_read_back_as_written() {
             assert_eq!(&json!(decision), expected, "{}", case.name);
         }
     }
+}
+
+/// `Some` for any value the field has, `null` included.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }

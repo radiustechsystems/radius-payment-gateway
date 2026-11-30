@@ -16,12 +16,15 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
-use crate::spec::{AgentMatch, ClientIp, Failure, Headers, LimitKey, SchemaId, Verdict};
+use crate::spec::{
+    AgentMatch, CallerMatch, CallerSource, ClientIp, Failure, Headers, LimitKey, SchemaId, Verdict,
+};
 
 /// A compiled policy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Compiled {
+    /// `radius.policy/0.3` when a rule matches on `caller` or `defaults.caller` is set,
     /// `radius.policy/0.2` when a rule matches on `agent`, otherwise `radius.policy/0.1`.
     pub schema: SchemaId,
     /// Increases with every change to the project's policy, endpoints or wallets it names.
@@ -39,6 +42,33 @@ pub struct Compiled {
     /// would follow, an endpoint's rules end with `<slug>/_unmatched`, which gives its other
     /// requests `defaults.unmatched`: a request only ever meets one endpoint's rules.
     pub rules: Vec<CompiledRule>,
+    /// Tips the gate answers at `tips.path`, before evaluating any rule. Absent when the policy
+    /// takes no tips, and in documents compiled before tips existed. A gate that doesn't know it
+    /// takes no tips: requests to the path go through the rules like any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tips: Option<CompiledTips>,
+}
+
+/// Tips, resolved: the bounds in USD and how they're paid.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CompiledTips {
+    /// A literal path no endpoint matches, e.g. `/tip`.
+    pub path: String,
+    pub description: String,
+    /// USD, e.g. `"0.05"`: the amount offered when the payer names none.
+    #[schemars(with = "String")]
+    pub suggested: Micros,
+    /// USD: the smallest amount a payer may name.
+    #[schemars(with = "String")]
+    pub min: Micros,
+    /// USD: the largest amount a payer may name.
+    #[schemars(with = "String")]
+    pub max: Micros,
+    /// One entry per accepted asset, in the order payers are offered them, each with `amount`
+    /// set to the suggested tip. For another amount a gate scales it: `usd_micros × 10^decimals
+    /// / 10^6` base units.
+    pub accepts: Vec<PaymentRequirement>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -48,6 +78,10 @@ pub struct CompiledDefaults {
     pub failure: Failure,
     pub client_ip: ClientIp,
     pub headers: Headers,
+    /// Where callers send their credential, the header name and scheme in lower case. Only in
+    /// `radius.policy/0.3` documents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<CallerSource>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -85,6 +119,10 @@ pub struct CompiledMatch {
     /// origin, or both. Only in `radius.policy/0.2` documents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentMatch>,
+    /// Whether the caller must be one the gate's identify hook verified (`identified: true`) or
+    /// one it didn't (`false`). Only in `radius.policy/0.3` documents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<CallerMatch>,
 }
 
 /// An endpoint resolved to what a request is matched against.
@@ -152,6 +190,12 @@ pub struct PaymentRequirement {
     pub pay_to: Address,
     /// The facilitator's URL, or null where the network has no default and the seller names one.
     pub facilitator: Option<String>,
+    /// The x402 requirement's scheme-specific `extra`, which gates offer buyers as it is. For
+    /// `exact` on an EVM network it's the token's EIP-712 domain, `name` and `version`, which
+    /// buyers sign against, and `assetTransferMethod` (`eip3009` or `permit2`), which they pick
+    /// the signing flow from. Absent in documents compiled before it was carried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// Lets the compiled schema accept `x402`, the charge action's former tag, which documents

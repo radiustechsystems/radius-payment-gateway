@@ -44,7 +44,8 @@ pub struct Request {
     /// Resolved per `defaults.client_ip` (see [`client_ip`]).
     #[serde(default)]
     pub client_ip: Option<IpAddr>,
-    /// Who the seller's identify hook verified the caller as, if anyone.
+    /// Who the seller's identify hook verified the caller as, if anyone. `match.caller` and limits
+    /// keyed by `caller` read it.
     #[serde(default)]
     pub caller: Option<Caller>,
     /// The agent as the gate verified it; none for browsers and unverified agents.
@@ -202,6 +203,30 @@ pub fn client_ip<'h>(
     }
 }
 
+/// The credential a request carries per `defaults.caller`, for the identify hook to verify: the
+/// named header's value, trimmed, and with a `scheme` the rest of a value that starts with that
+/// scheme (compared without regard to case) and whitespace. None without `defaults.caller`, when
+/// the header is missing or empty, or when it's sent with another scheme. `header` looks a request
+/// header up by its lower-case name.
+pub fn credential<'h>(
+    policy: &Compiled,
+    header: impl Fn(&str) -> Option<&'h str>,
+) -> Option<String> {
+    let source = policy.defaults.caller.as_ref()?;
+    let value = header(&source.header.to_ascii_lowercase())?.trim();
+    let token = match &source.scheme {
+        None => value,
+        Some(scheme) => {
+            let (given, rest) = value.split_once([' ', '\t'])?;
+            if !given.eq_ignore_ascii_case(scheme) {
+                return None;
+            }
+            rest.trim()
+        }
+    };
+    (!token.is_empty()).then(|| token.to_owned())
+}
+
 /// An address as proxies write it in a header: `203.0.113.5`, `203.0.113.5:4711`,
 /// `2001:db8::1`, `[2001:db8::1]` or `[2001:db8::1]:443`, ignoring surrounding whitespace.
 pub fn parse_ip(text: &str) -> Option<IpAddr> {
@@ -254,7 +279,10 @@ pub(crate) fn matches(matcher: &CompiledMatch, request: &Request) -> bool {
                 .is_some_and(|origin| wanted.signature_agent.contains(&origin));
         category && signed
     });
-    endpoint && ip && agent
+    let caller = matcher
+        .caller
+        .is_none_or(|wanted| wanted.identified == request.caller.is_some());
+    endpoint && ip && agent && caller
 }
 
 /// IPv4 clients count per address, IPv6 clients per /64: hosts usually get a whole /64, so

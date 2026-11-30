@@ -1,7 +1,7 @@
 //! Moving a policy between modes. Every token a policy accepts belongs to a network of its mode,
 //! so a switch has to take the policy's tokens along: each moves to the same token on its
 //! network's counterpart (SBC on Radius testnet becomes SBC on Radius), and one the new mode can't
-//! take yet (Base has no facilitator) falls back to the new mode's default. The switch never
+//! take yet (a network without a facilitator, say) falls back to the new mode's default. The switch never
 //! fails on a token of the old mode; it tells the caller what it changed instead.
 
 use std::collections::BTreeSet;
@@ -10,6 +10,7 @@ use std::str::FromStr;
 use alloy_primitives::Address;
 use domain::payment::{PaymentOption, asset_named, switch_option};
 use domain::pricing::catalog::{self, Mode, Scheme};
+use domain::pricing::settleable::Settleable;
 use domain::wallet::checksummed;
 
 use crate::spec::{Accept, Action, Rule, Spec, rule_field, rule_key};
@@ -32,9 +33,15 @@ pub struct AcceptChange {
 const DEFAULTS: &str = "defaults.payment.accepts";
 
 /// `spec` with every token it accepts moved to `to`, and what each became. Without
-/// `defaults.payment.accepts` the policy accepts the mode's default, so that's listed as the
-/// change and the document is left as it is. Nothing changes when `from` is `to`.
-pub fn switch_mode(spec: &Spec, from: Mode, to: Mode) -> (Spec, Vec<AcceptChange>) {
+/// `defaults.payment.accepts` the policy accepts every available token of its mode, so each of
+/// them is listed with its counterpart as the changes and the document is left as it is. Nothing
+/// changes when `from` is `to`.
+pub fn switch_mode(
+    spec: &Spec,
+    from: Mode,
+    to: Mode,
+    settleable: &Settleable,
+) -> (Spec, Vec<AcceptChange>) {
     let mut spec = spec.clone();
     let mut changes = Vec::new();
     if from == to {
@@ -47,22 +54,34 @@ pub fn switch_mode(spec: &Spec, from: Mode, to: Mode) -> (Spec, Vec<AcceptChange
         .filter(|payment| !payment.accepts.is_empty())
     {
         Some(payment) => {
-            payment.accepts = switch_accepts(&payment.accepts, to, DEFAULTS, None, &mut changes);
+            payment.accepts = switch_accepts(
+                &payment.accepts,
+                to,
+                settleable,
+                DEFAULTS,
+                None,
+                &mut changes,
+            );
         }
-        None => changes.push(AcceptChange {
-            field: DEFAULTS.to_owned(),
-            rule: None,
-            from: PaymentOption::default_for(from),
-            to: PaymentOption::default_for(to),
-            reason: None,
-        }),
+        None => {
+            for option in PaymentOption::defaults_for(from, settleable) {
+                let (to, reason) = switch_option(&option, to, settleable);
+                changes.push(AcceptChange {
+                    field: DEFAULTS.to_owned(),
+                    rule: None,
+                    from: option,
+                    to,
+                    reason,
+                });
+            }
+        }
     }
     for (index, rule) in spec.rules.iter_mut().enumerate() {
-        switch_rule(rule, None, index, to, &mut changes);
+        switch_rule(rule, None, index, to, settleable, &mut changes);
     }
     for (slug, endpoint) in &mut spec.endpoints {
         for (index, rule) in endpoint.rules.iter_mut().enumerate() {
-            switch_rule(rule, Some(slug), index, to, &mut changes);
+            switch_rule(rule, Some(slug), index, to, settleable, &mut changes);
         }
     }
     (spec, changes)
@@ -74,6 +93,7 @@ fn switch_rule(
     endpoint: Option<&str>,
     index: usize,
     mode: Mode,
+    settleable: &Settleable,
     changes: &mut Vec<AcceptChange>,
 ) {
     let key = rule_key(endpoint, &rule.id);
@@ -81,7 +101,14 @@ fn switch_rule(
     if let Action::Charge(charge) = &mut rule.action
         && let Some(accepts) = &charge.accepts
     {
-        charge.accepts = Some(switch_accepts(accepts, mode, &field, Some(&key), changes));
+        charge.accepts = Some(switch_accepts(
+            accepts,
+            mode,
+            settleable,
+            &field,
+            Some(&key),
+            changes,
+        ));
     }
 }
 
@@ -90,6 +117,7 @@ fn switch_rule(
 fn switch_accepts(
     accepts: &[Accept],
     mode: Mode,
+    settleable: &Settleable,
     field: &str,
     rule: Option<&str>,
     changes: &mut Vec<AcceptChange>,
@@ -101,7 +129,7 @@ fn switch_accepts(
             moved.push(accept.clone());
             continue;
         };
-        let (to, reason) = switch_option(&from, mode);
+        let (to, reason) = switch_option(&from, mode, settleable);
         changes.push(AcceptChange {
             field: field.to_owned(),
             rule: rule.map(str::to_owned),
@@ -153,12 +181,19 @@ fn accept_for(option: &PaymentOption, like: &Accept) -> Accept {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A switch with no facilitator heard from: the catalog alone decides.
+    fn switch_mode(spec: &Spec, from: Mode, to: Mode) -> (Spec, Vec<AcceptChange>) {
+        super::switch_mode(spec, from, to, &Settleable::unknown())
+    }
     use crate::spec::{Charge, Payment};
 
     const RADIUS_TESTNET: &str = "eip155:72344";
     const BASE_SEPOLIA: &str = "eip155:84532";
     const RADIUS: &str = "eip155:723487";
+    const BASE: &str = "eip155:8453";
     const BASE_SEPOLIA_USDC: &str = "0x036CbD53842c5426634e7929541eC2318f3dCF7e";
+    const BASE_USDC: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 
     fn accept(network: &str, asset: &str) -> Accept {
         Accept {
@@ -234,10 +269,9 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_the_default_for_a_token_the_new_mode_cant_take_yet() {
-        // Base can't settle payments yet, so both of Base Sepolia's tokens become the live
-        // default, which is also where Radius testnet's SBC goes: accepted once, in the form
-        // the first was written in (by address).
+    fn base_sepolia_tokens_move_to_base_in_the_form_they_were_written() {
+        // Base settles payments now, so both of Base Sepolia's tokens move to Base: the one
+        // written by address becomes Base's address, the one written by symbol stays a symbol.
         let spec = spec_accepting(vec![
             accept(BASE_SEPOLIA, BASE_SEPOLIA_USDC),
             accept(BASE_SEPOLIA, "SBC"),
@@ -245,10 +279,13 @@ mod tests {
         ]);
         let (live, changes) = switch_mode(&spec, Mode::Test, Mode::Production);
         assert_eq!(
-            live.defaults.payment.unwrap().accepts,
-            [accept(RADIUS, "0x33ad9e4BD16B69B5BFdED37D8B5D9fF9aba014Fb")]
+            live.defaults.payment.as_ref().unwrap().accepts,
+            [
+                accept(BASE, BASE_USDC),
+                accept(BASE, "SBC"),
+                accept(RADIUS, "SBC")
+            ]
         );
-        let reason = Some("Payments on Base can't be settled yet");
         assert_eq!(
             changes.iter().map(summary).collect::<Vec<_>>(),
             [
@@ -256,15 +293,15 @@ mod tests {
                     DEFAULTS,
                     None,
                     "USDC on Base Sepolia".to_owned(),
-                    "SBC on Radius".to_owned(),
-                    reason
+                    "USDC on Base".to_owned(),
+                    None
                 ),
                 (
                     DEFAULTS,
                     None,
                     "SBC on Base Sepolia".to_owned(),
-                    "SBC on Radius".to_owned(),
-                    reason
+                    "SBC on Base".to_owned(),
+                    None
                 ),
                 (
                     DEFAULTS,
@@ -275,6 +312,18 @@ mod tests {
                 ),
             ]
         );
+
+        // And back.
+        let (test, changes) = switch_mode(&live, Mode::Production, Mode::Test);
+        assert_eq!(
+            test.defaults.payment.unwrap().accepts,
+            [
+                accept(BASE_SEPOLIA, BASE_SEPOLIA_USDC),
+                accept(BASE_SEPOLIA, "SBC"),
+                accept(RADIUS_TESTNET, "SBC")
+            ]
+        );
+        assert!(changes.iter().all(|change| change.reason.is_none()));
     }
 
     #[test]
@@ -309,7 +358,7 @@ mod tests {
         assert_eq!(accepts(&live.rules[1]), None);
         assert_eq!(
             accepts(&live.endpoints["price"].rules[0]),
-            Some(vec![accept(RADIUS, "SBC")])
+            Some(vec![accept(BASE, "USDC")])
         );
         assert_eq!(
             changes.iter().map(summary).collect::<Vec<_>>(),
@@ -319,6 +368,27 @@ mod tests {
                     None,
                     "SBC on Radius testnet".to_owned(),
                     "SBC on Radius".to_owned(),
+                    None
+                ),
+                (
+                    DEFAULTS,
+                    None,
+                    "USDC on Base Sepolia".to_owned(),
+                    "USDC on Base".to_owned(),
+                    None
+                ),
+                (
+                    DEFAULTS,
+                    None,
+                    "SBC on Base Sepolia".to_owned(),
+                    "SBC on Base".to_owned(),
+                    None
+                ),
+                (
+                    DEFAULTS,
+                    None,
+                    "OUSD on Tempo Moderato".to_owned(),
+                    "OUSD on Tempo".to_owned(),
                     None
                 ),
                 (
@@ -332,27 +402,50 @@ mod tests {
                     "endpoints.price.rules[0].action.accepts",
                     Some("price/metered"),
                     "USDC on Base Sepolia".to_owned(),
-                    "SBC on Radius".to_owned(),
-                    Some("Payments on Base can't be settled yet")
+                    "USDC on Base".to_owned(),
+                    None
                 ),
             ]
         );
     }
 
     #[test]
-    fn a_policy_on_the_default_token_lists_the_new_default_and_keeps_its_document() {
+    fn a_policy_on_the_default_tokens_lists_each_new_one_and_keeps_its_document() {
+        // Without `accepts` the policy takes every token of its mode, so the switch maps each.
         let spec = Spec::new();
         let (live, changes) = switch_mode(&spec, Mode::Test, Mode::Production);
         assert_eq!(live, spec);
+        let moved = |changes: &[AcceptChange]| {
+            changes
+                .iter()
+                .map(|change| {
+                    let (field, rule, from, to, reason) = summary(change);
+                    assert_eq!((field, rule, reason), (DEFAULTS, None, None));
+                    (from, to)
+                })
+                .collect::<Vec<_>>()
+        };
+        let pair = |from: &str, to: &str| (from.to_owned(), to.to_owned());
         assert_eq!(
-            changes.iter().map(summary).collect::<Vec<_>>(),
-            [(
-                DEFAULTS,
-                None,
-                "SBC on Radius testnet".to_owned(),
-                "SBC on Radius".to_owned(),
-                None
-            )]
+            moved(&changes),
+            [
+                pair("SBC on Radius testnet", "SBC on Radius"),
+                pair("USDC on Base Sepolia", "USDC on Base"),
+                pair("SBC on Base Sepolia", "SBC on Base"),
+                pair("OUSD on Tempo Moderato", "OUSD on Tempo"),
+            ]
+        );
+
+        let (test, changes) = switch_mode(&spec, Mode::Production, Mode::Test);
+        assert_eq!(test, spec);
+        assert_eq!(
+            moved(&changes),
+            [
+                pair("SBC on Radius", "SBC on Radius testnet"),
+                pair("USDC on Base", "USDC on Base Sepolia"),
+                pair("SBC on Base", "SBC on Base Sepolia"),
+                pair("OUSD on Tempo", "OUSD on Tempo Moderato"),
+            ]
         );
     }
 

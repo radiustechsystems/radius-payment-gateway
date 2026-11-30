@@ -15,8 +15,8 @@ client ── https ──▶ nginx ── http ──▶ radius-gateway ── 
 
 It implements the platform's [gate standard](https://github.com/radiustechsystems/radius-platform/blob/main/docs/gates/standard.md)
 and embeds the platform's reference evaluator (`crates/policy`), so matching, limits and
-decisions are the reference implementation. Accepted policy formats: `radius.policy/0.1` and
-`radius.policy/0.2` (logged at startup).
+decisions are the reference implementation. Accepted policy formats: `radius.policy/0.1`, `0.2` and
+`0.3` (logged at startup).
 
 ## What it does with a request
 
@@ -239,6 +239,10 @@ are never logged.
   `allow` rule for preflight routes if browsers call the API directly.
 - `radius.policy/0.2` agent rules (`match.agent`) never match: the gateway has no way to verify
   an agent's identity yet.
+- `radius.policy/0.3` callers with an API key aren't verified: rules for them
+  (`match.caller: { identified: true }`) never match, and `key: caller` limits count by IP. A
+  policy that takes keys charges keyholders like everyone else, and answers `401 key_required`
+  where it charges no one.
 
 ## Development
 

@@ -144,7 +144,7 @@ mod tests {
             rules: vec![Rule {
                 matcher: Match {
                     ip_in: vec!["203.0.113.0/24".to_owned()],
-                    agent: None,
+                    ..Match::default()
                 },
                 ..rule("deny-abusive")
             }],
@@ -185,7 +185,7 @@ mod tests {
         let partners = EndpointRule {
             matcher: Match {
                 ip_in: vec!["198.51.100.0/24".to_owned()],
-                agent: None,
+                ..Match::default()
             },
             ..EndpointRule::charge("0.0005", "Partner price")
         };

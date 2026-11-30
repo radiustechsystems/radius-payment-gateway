@@ -11,6 +11,7 @@ use std::str::FromStr;
 use alloy_primitives::Address;
 
 use crate::pricing::catalog::{self, AddressFamily, Asset, Mode, Network, Scheme, Status};
+use crate::pricing::settleable::Settleable;
 use crate::validation::FieldErrors;
 
 /// One way to pay: an asset on a network, with a scheme.
@@ -34,13 +35,26 @@ pub struct PaymentOptionDraft {
 impl PaymentOption {
     /// The first available asset and scheme of a mode's first available network: what a project
     /// accepts until it chooses.
-    pub fn default_for(mode: Mode) -> Self {
-        let (network, asset, scheme) = catalog::default_for(mode);
+    pub fn default_for(mode: Mode, settleable: &Settleable) -> Self {
+        let (network, asset, scheme) = catalog::default_for(mode, settleable);
         Self {
             network,
             asset,
             scheme,
         }
+    }
+
+    /// Every available token of a mode, one option each: what a project accepts until it
+    /// chooses. The first is [`PaymentOption::default_for`].
+    pub fn defaults_for(mode: Mode, settleable: &Settleable) -> Vec<Self> {
+        catalog::defaults_for(mode, settleable)
+            .into_iter()
+            .map(|(network, asset, scheme)| Self {
+                network,
+                asset,
+                scheme,
+            })
+            .collect()
     }
 
     /// Whether a wallet of `family` can receive payments made with this option.
@@ -96,8 +110,13 @@ pub fn asset_named(network: &Network, text: &str) -> Option<&'static Asset> {
 
 /// What `option` becomes when its project switches to `mode`: the same token on its network's
 /// counterpart in `mode` (SBC on Radius testnet becomes SBC on Radius), or, when that network
-/// can't take it yet, `mode`'s default and the reason. An option already of `mode` stays as it is.
-pub fn switch_option(option: &PaymentOption, mode: Mode) -> (PaymentOption, Option<String>) {
+/// can't take it yet (or its facilitator doesn't settle it, per `settleable`), `mode`'s default
+/// and the reason. An option already of `mode` stays as it is.
+pub fn switch_option(
+    option: &PaymentOption,
+    mode: Mode,
+    settleable: &Settleable,
+) -> (PaymentOption, Option<String>) {
     if option.network.mode == mode {
         return (*option, None);
     }
@@ -122,6 +141,9 @@ pub fn switch_option(option: &PaymentOption, mode: Mode) -> (PaymentOption, Opti
                 network.label,
                 option.scheme.as_str()
             ),
+            Some(asset) if !settleable.settles(network, asset, option.scheme) => {
+                format!("{} on {} can't be settled yet", asset.symbol, network.label)
+            }
             Some(asset) => {
                 return (
                     PaymentOption {
@@ -134,7 +156,7 @@ pub fn switch_option(option: &PaymentOption, mode: Mode) -> (PaymentOption, Opti
             }
         }
     };
-    (PaymentOption::default_for(mode), Some(reason))
+    (PaymentOption::default_for(mode, settleable), Some(reason))
 }
 
 /// Checks a list of payment options against the catalog for `mode`: at least one, each network of
@@ -210,7 +232,12 @@ pub fn validate_accepts(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use super::*;
+
+    /// No facilitator heard from: the catalog alone decides.
+    static UNKNOWN: LazyLock<Settleable> = LazyLock::new(Settleable::unknown);
 
     const BASE_USDC: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
     const BASE_SBC: &str = "0xfdcC3dd6671eaB0709A4C0f3F53De9a333d80798";
@@ -332,21 +359,22 @@ mod tests {
         let labels = |option: &PaymentOption| (option.network.label, option.asset.symbol);
 
         // The same token on the counterpart, both ways.
-        let (live, reason) = switch_option(&resolve("eip155:72344", "SBC"), Mode::Production);
+        let (live, reason) =
+            switch_option(&resolve("eip155:72344", "SBC"), Mode::Production, &UNKNOWN);
         assert_eq!((labels(&live), reason), (("Radius", "SBC"), None));
-        let (test, reason) = switch_option(&resolve("eip155:723487", "SBC"), Mode::Test);
+        let (test, reason) = switch_option(&resolve("eip155:723487", "SBC"), Mode::Test, &UNKNOWN);
         assert_eq!((labels(&test), reason), (("Radius testnet", "SBC"), None));
         // Already of the mode: nothing changes.
-        let (same, reason) = switch_option(&resolve("eip155:723487", "SBC"), Mode::Production);
+        let (same, reason) =
+            switch_option(&resolve("eip155:723487", "SBC"), Mode::Production, &UNKNOWN);
         assert_eq!((labels(&same), reason), (("Radius", "SBC"), None));
 
-        // Base can't settle payments yet, so Base Sepolia's tokens fall back to the default.
-        let (live, reason) = switch_option(&resolve("eip155:84532", "USDC"), Mode::Production);
-        assert_eq!(labels(&live), ("Radius", "SBC"));
-        assert_eq!(
-            reason.as_deref(),
-            Some("Payments on Base can't be settled yet")
-        );
+        // Base Sepolia's tokens move to Base, which settles through the mainnet facilitator.
+        for symbol in ["USDC", "SBC"] {
+            let (live, reason) =
+                switch_option(&resolve("eip155:84532", symbol), Mode::Production, &UNKNOWN);
+            assert_eq!((labels(&live), reason), (("Base", symbol), None));
+        }
 
         // A token the counterpart lacks falls back too.
         static ONLY_HERE: Asset = Asset {
@@ -355,18 +383,19 @@ mod tests {
         };
         let mut only = resolve("eip155:72344", "SBC");
         only.asset = &ONLY_HERE;
-        let (live, reason) = switch_option(&only, Mode::Production);
+        let (live, reason) = switch_option(&only, Mode::Production, &UNKNOWN);
         assert_eq!(labels(&live), ("Radius", "SBC"));
         assert_eq!(reason.as_deref(), Some("ONLY isn't on Radius"));
     }
 
     #[test]
     fn rejects_options_that_are_coming_soon_or_unsupported() {
+        // Base: the production networks follow the test ones in the catalog.
         static SOON: Network = Network {
             status: Status::ComingSoon,
-            ..catalog::NETWORKS[3]
+            ..catalog::NETWORKS[4]
         };
-        let mut options = [PaymentOption::default_for(Mode::Production)];
+        let mut options = [PaymentOption::default_for(Mode::Production, &UNKNOWN)];
         options[0].network = &SOON;
         assert_eq!(
             check_usable(&options, "accepts").get("accepts[0].network"),
@@ -377,7 +406,7 @@ mod tests {
             status: Status::ComingSoon,
             ..catalog::ASSETS[0]
         };
-        let mut options = [PaymentOption::default_for(Mode::Test)];
+        let mut options = [PaymentOption::default_for(Mode::Test, &UNKNOWN)];
         options[0].asset = &SOON_ASSET;
         assert_eq!(
             check_usable(&options, "accepts").get("accepts[0].asset"),

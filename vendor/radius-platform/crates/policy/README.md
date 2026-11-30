@@ -1,6 +1,6 @@
 # policy
 
-`radius.policy/0.1` and `0.2` (which adds `match.agent`): how a project decides what happens to each request to its endpoints. Pure
+`radius.policy/0.1`, `0.2` (which adds `match.agent`) and `0.3` (which adds `match.caller` and `defaults.caller`, for an API key or a payment): how a project decides what happens to each request to its endpoints. Pure
 Rust, no IO and no async.
 
 - **Authored form** (`spec`): what sellers write, as YAML or JSON (canonical), and what the
@@ -13,7 +13,7 @@ Rust, no IO and no async.
   (gates) read; what they must do with it is in `docs/gates/` at the repository root, and changes to
   either form follow `docs/gates/changes.md`. Endpoints, windows, wallets, prices (in each token's atomic units), decimals and
   facilitators are resolved, so evaluating it needs no lookups. Networks without a facilitator
-  (Base, for now) are refused. It is the wire contract. Its
+  are refused. It is the wire contract. Its
   rules are one ordered list: the top-level rules, then each endpoint's, named
   `<endpoint>/<id>` (`tx-lookup/freemium`), the most specific route's first (a literal segment
   before `:name`, `:name` before a trailing `*`; `domain::matching::cmp_specificity`). Where a
@@ -36,10 +36,10 @@ Rust, no IO and no async.
 
 ## Schemas
 
-`schema/radius.policy-0.2.schema.json` (authored) and
-`schema/radius.policy-0.2.compiled.schema.json` (compiled) are generated from the types with
-schemars and checked in. They describe the newest version, `0.2`, and read `0.1` documents too,
-since `0.2` only adds fields and values. A test fails when they drift; regenerate them with:
+`schema/radius.policy-0.3.schema.json` (authored) and
+`schema/radius.policy-0.3.compiled.schema.json` (compiled) are generated from the types with
+schemars and checked in. They describe the newest version, `0.3`, and read `0.1` and `0.2`
+documents too, since each version only adds fields and values. A test fails when they drift; regenerate them with:
 
 ```sh
 UPDATE_SCHEMAS=1 cargo test -p policy --test schema

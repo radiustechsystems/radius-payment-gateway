@@ -37,6 +37,21 @@ pub fn escape(text: &str) -> String {
     out
 }
 
+/// `text` as a paragraph of its own: [`escape`], and a leading `-`, `+` or `1.` backslash-escaped
+/// too, as nothing before it on the line keeps it from starting a list.
+pub fn paragraph(text: &str) -> String {
+    let escaped = escape(text);
+    let digits = escaped.chars().take_while(char::is_ascii_digit).count();
+    let list_marker = matches!(escaped.chars().next(), Some('-' | '+'))
+        || (digits > 0 && matches!(escaped[digits..].chars().next(), Some('.' | ')')));
+    if !list_marker {
+        return escaped;
+    }
+    // The marker is its first non-digit character.
+    let at = if digits > 0 { digits } else { 0 };
+    format!("{}\\{}", &escaped[..at], &escaped[at..])
+}
+
 /// `text` as an inline code span, fenced with one more backtick than its longest run of them,
 /// and padded with a space when it starts or ends with one. Whitespace is collapsed and control
 /// characters dropped as in [`escape`]; nothing else needs escaping inside a code span.
@@ -61,6 +76,18 @@ pub fn code_span(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paragraph_cannot_start_a_list() {
+        assert_eq!(paragraph("Find emoji."), "Find emoji.");
+        assert_eq!(paragraph("Prices - in dollars"), "Prices - in dollars");
+        assert_eq!(paragraph("- one\n- two"), "\\- one - two");
+        assert_eq!(paragraph("+ one"), "\\+ one");
+        assert_eq!(paragraph("12. one"), "12\\. one");
+        assert_eq!(paragraph("1) one"), "1\\) one");
+        assert_eq!(paragraph("2024 was a year"), "2024 was a year");
+        assert_eq!(paragraph("# Heading\n> quote"), "\\# Heading &gt; quote");
+    }
 
     #[test]
     fn plain_text_passes_through() {

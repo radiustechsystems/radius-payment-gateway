@@ -44,9 +44,12 @@ use serde::{Deserialize, Serialize};
 /// The `schema` value of this version.
 pub const SCHEMA: &str = "radius.policy/0.1";
 
-/// Which version of the policy format a document uses. Authored documents may name either; the
-/// compiler emits `radius.policy/0.2` only for a policy with a rule that matches on `agent`, so
-/// gates that don't know agent matching refuse that document instead of over-matching.
+/// Which version of the policy format a document uses. Authored documents may name any; the
+/// compiler emits the oldest version that has every feature the policy uses: `radius.policy/0.3`
+/// for a policy that matches on `caller` or says where callers' credentials are
+/// (`defaults.caller`), `radius.policy/0.2` for one that matches on `agent`, and
+/// `radius.policy/0.1` otherwise. Gates that don't know a feature then refuse the document instead
+/// of over-matching.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum SchemaId {
     #[default]
@@ -55,14 +58,17 @@ pub enum SchemaId {
     /// Adds `match.agent`.
     #[serde(rename = "radius.policy/0.2")]
     V0_2,
+    /// Adds `match.caller` and `defaults.caller`.
+    #[serde(rename = "radius.policy/0.3")]
+    V0_3,
 }
 
 /// A project's policy as authored.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(title = "radius.policy/0.2")]
+#[schemars(title = "radius.policy/0.3")]
 pub struct Spec {
-    /// `radius.policy/0.1` or `radius.policy/0.2`; both accept every field.
+    /// `radius.policy/0.1`, `0.2` or `0.3`; each accepts every field.
     pub schema: SchemaId,
     #[serde(default)]
     pub defaults: Defaults,
@@ -74,6 +80,39 @@ pub struct Spec {
     /// top-level ones.
     #[serde(default)]
     pub endpoints: BTreeMap<String, Endpoint>,
+    /// Lets agents tip the project: the gate answers `tips.path` itself, with a payment of the
+    /// payer's choosing between `min` and `max`, paid like a charge to `defaults.payment`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tips: Option<Tips>,
+}
+
+/// Tips: payments an agent chooses to make, of an amount it picks within bounds. The gate answers
+/// `GET <path>` with the terms and `POST <path>?amount=<usd>` with a payment requirement for that
+/// amount (the suggested amount without one). Tips are paid in `defaults.payment.accepts` to
+/// `defaults.payment.pay_to`, which must be set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Tips {
+    /// Where the gate answers tips: a literal path starting with `/`, which no endpoint of the
+    /// project may match. Defaults to `/tip`.
+    #[serde(default = "default_tip_path")]
+    pub path: String,
+    /// USD amount offered when the payer names none, as a decimal string with up to 6 places,
+    /// between `min` and `max`.
+    pub suggested: String,
+    /// The smallest tip in USD, above 0.
+    pub min: String,
+    /// The largest tip in USD, at most 1000.
+    pub max: String,
+    /// Shown to payers and in pricing.md, e.g. "Thanks for supporting open data".
+    pub description: String,
+}
+
+/// Where tips are answered unless a policy says otherwise.
+pub const DEFAULT_TIP_PATH: &str = "/tip";
+
+fn default_tip_path() -> String {
+    DEFAULT_TIP_PATH.to_owned()
 }
 
 /// What a policy does with one endpoint's requests.
@@ -100,8 +139,14 @@ pub struct Defaults {
     pub client_ip: ClientIp,
     #[serde(default)]
     pub headers: Headers,
-    /// How charge actions are paid unless they say otherwise. Without it, actions accept the
-    /// mode's default token and must name their own `pay_to`.
+    /// Where callers send the credential (an API key) that the gate's identify hook verifies:
+    /// a request header, and for `Authorization` its scheme. The gate reads it from there and
+    /// pricing.md tells agents where to send it. Without it the identify hook finds the credential
+    /// itself, wherever the seller's API takes it. Compiles to `radius.policy/0.3`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<CallerSource>,
+    /// How charge actions are paid unless they say otherwise. Without it, actions accept every
+    /// available token of the mode and must name their own `pay_to`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payment: Option<Payment>,
 }
@@ -192,12 +237,26 @@ impl Default for Headers {
     }
 }
 
+/// Where callers send their credential.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CallerSource {
+    /// The request header, e.g. `x-api-key` or `authorization`. Not a payment header.
+    pub header: String,
+    /// The authentication scheme before the credential, e.g. `bearer` for `Authorization: Bearer
+    /// <key>`; required for `authorization`. With it, only a value with this scheme (compared
+    /// without regard to case) holds a credential, so an MPP payment (`Authorization: Payment …`)
+    /// is never read as one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+}
+
 /// How charge actions are paid by default.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Payment {
-    /// The networks and tokens payers may use, on the project's mode. Defaults to the mode's
-    /// default token.
+    /// The networks and tokens payers may use, on the project's mode. Defaults to every available
+    /// token of the mode.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accepts: Vec<Accept>,
     /// A registered wallet's address.
@@ -253,12 +312,24 @@ pub struct Match {
     /// doesn't match. Compiles to `radius.policy/0.2`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentMatch>,
+    /// Whether the seller's identify hook verified the caller (`identified: true`, a valid API
+    /// key, say) or not (`identified: false`). Compiles to `radius.policy/0.3`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<CallerMatch>,
 }
 
 impl Match {
     pub fn is_empty(&self) -> bool {
-        self.ip_in.is_empty() && self.agent.is_none()
+        self.ip_in.is_empty() && self.agent.is_none() && self.caller.is_none()
     }
+}
+
+/// Which callers a rule is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CallerMatch {
+    /// `true`: only callers the identify hook verified; `false`: only those it didn't.
+    pub identified: bool,
 }
 
 /// Which verified agents a rule is for. At least one field; fields are ANDed and values in a list
