@@ -14,6 +14,7 @@ use http::{HeaderMap, HeaderValue, Request, StatusCode};
 use tokio::net::TcpListener;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 
+use crate::auth::ForwardAuth;
 use crate::config::{Config, NoPolicy};
 use crate::counters::MemoryStore;
 use crate::error::error_response;
@@ -69,6 +70,7 @@ impl AppState {
             facilitator.clone(),
             config.poll_interval,
             required.project_id,
+            config.auth_url.is_some(),
         ));
         let mut first_polled = false;
         if !config.startup_policy_wait.is_zero() {
@@ -82,8 +84,21 @@ impl AppState {
         }
         tokio::spawn(poller.clone().run(!first_polled));
 
+        let auth = config
+            .auth_url
+            .clone()
+            .map(|url| {
+                ForwardAuth::new(
+                    url,
+                    config.auth_caller_header.clone(),
+                    config.auth_timeout,
+                    config.auth_cache_ttl,
+                )
+            })
+            .transpose()?;
         let gate = Gate {
             policy,
+            auth,
             upstream,
             counters: store.clone(),
             claims: store.clone(),

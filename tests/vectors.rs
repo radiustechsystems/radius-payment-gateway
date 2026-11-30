@@ -179,7 +179,7 @@ fn every_vector_policy_validates() {
             .parse()
             .unwrap();
         let body = serde_json::to_vec(&value["policy"]).unwrap();
-        radius_gateway::policy::validate(&body, project)
+        radius_gateway::policy::validate(&body, project, false)
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     }
 }

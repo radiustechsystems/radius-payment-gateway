@@ -42,7 +42,13 @@ pub struct Validated {
     pub warnings: Vec<String>,
 }
 
-pub fn validate(body: &[u8], expected_project: Uuid) -> Result<Validated, InvalidPolicy> {
+/// `identifies` says whether the gateway verifies callers' keys (`--auth-url`); without it,
+/// rules and limits for callers are warned about.
+pub fn validate(
+    body: &[u8],
+    expected_project: Uuid,
+    identifies: bool,
+) -> Result<Validated, InvalidPolicy> {
     let value: Value =
         serde_json::from_slice(body).map_err(|error| InvalidPolicy::NotJson(error.to_string()))?;
     // Checked first, so a future version is reported as such rather than as a parse error.
@@ -99,18 +105,19 @@ pub fn validate(body: &[u8], expected_project: Uuid) -> Result<Validated, Invali
                 "{at}: matches on agent, which this gateway can't verify, so the rule never matches"
             ));
         }
-        if rule.matcher.caller.is_some_and(|caller| caller.identified) {
+        if !identifies && rule.matcher.caller.is_some_and(|caller| caller.identified) {
             warnings.push(format!(
-                "{at}: matches callers with an API key, which this gateway can't verify, so the rule never matches"
+                "{at}: matches callers with an API key, which this gateway can't verify without --auth-url, so the rule never matches"
             ));
         }
-        if [rule.rate_limit, rule.free_quota]
-            .iter()
-            .flatten()
-            .any(|limit| limit.key == LimitKey::Caller)
+        if !identifies
+            && [rule.rate_limit, rule.free_quota]
+                .iter()
+                .flatten()
+                .any(|limit| limit.key == LimitKey::Caller)
         {
             warnings.push(format!(
-                "{at}: counts by caller, which this gateway can't verify, so it counts by IP"
+                "{at}: counts by caller, which this gateway can't verify without --auth-url, so it counts by IP"
             ));
         }
         if [rule.rate_limit, rule.free_quota]
@@ -178,6 +185,7 @@ mod tests {
         validate(
             &serde_json::to_vec(value).unwrap(),
             PROJECT.parse().unwrap(),
+            false,
         )
     }
 

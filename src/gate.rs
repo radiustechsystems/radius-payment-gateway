@@ -12,6 +12,7 @@ use policy::Compiled;
 use policy::eval::{Decision, Outcome};
 use tracing::Instrument;
 
+use crate::auth::{ForwardAuth, Identified};
 use crate::config::NoPolicy;
 use crate::counters::{ClaimGuard, CounterStore, TicketStore};
 use crate::error::error_response;
@@ -22,8 +23,14 @@ use crate::proxy::{Upstream, UpstreamError};
 use crate::ticket;
 use crate::x402::{self, Charge, ChargeContext, FacilitatorClient};
 
+/// The header that tells the upstream which caller the auth service identified. The gateway
+/// removes any copy a client sends, so the upstream can trust it.
+pub const CALLER_HEADER: HeaderName = HeaderName::from_static("x-radius-caller");
+
 pub struct Gate {
     pub policy: Arc<PolicyHandle>,
+    /// The seller's auth service, the gateway's identify hook; none when it isn't configured.
+    pub auth: Option<Arc<ForwardAuth>>,
     pub upstream: Upstream,
     pub counters: Arc<dyn CounterStore>,
     pub claims: Arc<dyn ClaimGuard>,
@@ -71,6 +78,7 @@ impl Gate {
     async fn decide_and_respond(&self, request: Request<Body>, peer: SocketAddr) -> Response {
         let span = tracing::Span::current();
         let mut request = request;
+        request.headers_mut().remove(CALLER_HEADER);
         // A ticket from the payment page delivers a purchase already settled: once, for the
         // exact method and URL it was issued for, without the policy counting the request again.
         if let Some(id) = ticket::take_from_request(request.headers_mut()) {
@@ -138,7 +146,7 @@ impl Gate {
         let compiled = &loaded.compiled;
         span.record("policy.version", compiled.version);
 
-        let described = eval::describe(&request, compiled, peer);
+        let mut described = eval::describe(&request, compiled, peer);
         if eval::ambiguous_path(compiled, &described) {
             span.record("decision", "deny:ambiguous_path");
             return error_response(
@@ -146,6 +154,11 @@ impl Gate {
                 "ambiguous_path",
                 "the path's percent-encoding changes which rule applies; send it decoded",
             );
+        }
+        if let Some(auth) = &self.auth
+            && let Some(refusal) = identify(auth, compiled, &mut request, &mut described).await
+        {
+            return refusal;
         }
         let decision = eval::evaluate(compiled, &described, self.counters.as_ref()).await;
         span.record("rule", decision.rule.as_deref().unwrap_or("none"));
@@ -204,6 +217,64 @@ impl Gate {
             Err(error) => upstream_failed(error),
         }
     }
+}
+
+/// Asks the auth service about the request's key, if it carries one where the policy says keys
+/// go. An accepted key makes the request's caller and is passed to the upstream in
+/// [`CALLER_HEADER`]; a refused one, or no answer, is the response.
+async fn identify(
+    auth: &ForwardAuth,
+    compiled: &Compiled,
+    request: &mut Request<Body>,
+    described: &mut policy::eval::Request,
+) -> Option<Response> {
+    let headers = request.headers();
+    let credential = policy::eval::credential(compiled, |name| {
+        headers.get(name).and_then(|value| value.to_str().ok())
+    })?;
+    let source = compiled.defaults.caller.as_ref()?;
+    let value = headers
+        .get(source.header.as_str())?
+        .to_str()
+        .ok()?
+        .to_owned();
+    let span = tracing::Span::current();
+    match auth.identify(&credential, &source.header, &value).await {
+        Ok(Identified::Caller(id)) => {
+            let Ok(header) = HeaderValue::from_str(&id) else {
+                return Some(auth_unavailable(&"the caller ID isn't a header value"));
+            };
+            request.headers_mut().insert(CALLER_HEADER, header);
+            described.caller = Some(policy::eval::Caller { id });
+            None
+        }
+        Ok(Identified::Refused) => {
+            span.record("rule", "none");
+            span.record("decision", "deny:invalid_credentials");
+            let mut response = error_response(
+                StatusCode::UNAUTHORIZED,
+                "invalid_credentials",
+                "the credential wasn't accepted",
+            );
+            if let Some(challenge) = challenge(compiled, Some("invalid_token")) {
+                response.headers_mut().insert(WWW_AUTHENTICATE, challenge);
+            }
+            Some(response)
+        }
+        Err(error) => Some(auth_unavailable(&error)),
+    }
+}
+
+fn auth_unavailable(error: &dyn std::fmt::Display) -> Response {
+    tracing::warn!(error = %error, "the auth service couldn't check a key");
+    let span = tracing::Span::current();
+    span.record("rule", "none");
+    span.record("decision", "deny:auth_unavailable");
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "auth_unavailable",
+        "the API key couldn't be checked; try again",
+    )
 }
 
 /// Adds the decision's headers (`RateLimit-*`, `Retry-After`) to a response.
