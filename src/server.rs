@@ -17,6 +17,7 @@ use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetReques
 use crate::config::{Config, NoPolicy};
 use crate::counters::MemoryStore;
 use crate::error::error_response;
+use crate::events::{EventSender, EventSettings};
 use crate::gate::{Gate, PaymentSettings};
 use crate::pages::{ASSETS_PREFIX, Pages};
 use crate::policy::{ACCEPTED_SCHEMAS, PlatformClient, PolicyHandle, Poller};
@@ -29,7 +30,12 @@ pub struct AppState {
     pub gates: Vec<Arc<Gate>>,
     pub pollers: Vec<Arc<Poller>>,
     pub pages: Arc<Pages>,
+    /// Reports payment events, when `--events-url` is set; flushed on shutdown.
+    pub events: Option<Arc<EventSender>>,
 }
+
+/// How long shutdown waits for queued payment events to be sent: a batch's retry deadline.
+const EVENTS_SHUTDOWN_WAIT: Duration = Duration::from_secs(25);
 
 impl AppState {
     /// Builds the gates and fetches each policy once, waiting up to `startup_policy_wait`.
@@ -82,6 +88,19 @@ impl AppState {
         }
         tokio::spawn(poller.clone().run(!first_polled));
 
+        let events = match &config.events_url {
+            Some(url) => {
+                tracing::info!(events = %url, "reporting payment events");
+                Some(Arc::new(EventSender::spawn(EventSettings::new(
+                    url.clone(),
+                    required.platform_api_key.clone(),
+                    required.organization_id.to_owned(),
+                    required.project_id,
+                ))?))
+            }
+            None => None,
+        };
+
         let gate = Gate {
             policy,
             upstream,
@@ -100,11 +119,13 @@ impl AppState {
                 brand_url: config.brand_url.clone(),
                 ticket_ttl: config.ticket_ttl,
             },
+            events: events.clone(),
         };
         Ok(Self {
             gates: vec![Arc::new(gate)],
             pollers: vec![poller],
             pages,
+            events,
         })
     }
 
@@ -273,6 +294,9 @@ impl App {
         let admin = axum::serve(self.admin_listener, admin_router(self.state.clone()))
             .with_graceful_shutdown(wait(rx));
         tokio::try_join!(proxy, admin)?;
+        if let Some(events) = &self.state.events {
+            events.shutdown(EVENTS_SHUTDOWN_WAIT).await;
+        }
         Ok(())
     }
 }

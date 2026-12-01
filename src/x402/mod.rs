@@ -24,6 +24,7 @@ use serde_json::Value;
 
 use crate::counters::{ClaimGuard, Ticket, TicketStore, UnknownSettlement};
 use crate::error::{error_response, uncacheable_error};
+use crate::events::{EventData, EventSender, Kind, PaymentEvent};
 use crate::gate::upstream_failed;
 use crate::pages::{PageOption, PageVars, Pages, negotiate};
 use crate::proxy::{UpstreamError, strip_framing};
@@ -72,6 +73,20 @@ pub struct ChargeContext<'a> {
     pub brand_url: Option<&'a str>,
     pub tickets: &'a Arc<dyn TicketStore>,
     pub ticket_ttl: Duration,
+    /// Where the payment's events go, when the gate reports them and the charge has an endpoint.
+    pub events: Option<EventReporting<'a>>,
+}
+
+/// What a charge reports its payment's events with: the sender, and what was paid for.
+pub struct EventReporting<'a> {
+    pub sender: &'a EventSender,
+    pub endpoint_slug: &'a str,
+    /// The endpoint's path pattern, e.g. `/tx/:hash`.
+    pub route: String,
+    pub rule_id: Option<&'a str>,
+    pub policy_version: u64,
+    /// The method the policy saw: HEAD counts as GET.
+    pub method: String,
 }
 
 /// How a charge ended, for telemetry.
@@ -785,6 +800,18 @@ where
     // receipt wait it reports as `settlement_pending`), and the transfer can still land. Only a
     // refusal asks the buyer for a new payment; any other failure is answered as unknown.
     held.settling();
+    // The gate commits to charging here, so the payment is `accepted`. Its outcome joins it below
+    // when there is one; otherwise `accepted` goes alone when `report` is dropped, also when the
+    // request is.
+    let payer = verification
+        .payer
+        .clone()
+        .or_else(|| payer_of(payload))
+        .unwrap_or_default();
+    let mut report = ctx
+        .events
+        .as_ref()
+        .map(|events| Report::accepted(events, &held.id, offered, payer));
     let settlement = match ctx.facilitator.settle(facilitator, payload, offered).await {
         Ok(settlement) => settlement,
         Err(error) => {
@@ -812,6 +839,17 @@ where
                 ChargeOutcome::Unknown,
             );
         }
+        // A refusal that only says another copy of this payment got there first says nothing of
+        // this payment's outcome: that copy reports it.
+        if let Some(report) = report.as_mut()
+            && !refused_for_another_copy(reason)
+        {
+            let tx_hash = tx_hash(&settlement.transaction);
+            report.add(Kind::Failed, |data| {
+                data.failure_reason = Some(reason.to_owned());
+                data.tx_hash = tx_hash;
+            });
+        }
         if settlement.transaction.is_empty() {
             tracing::warn!(reason, "settlement failed");
         } else {
@@ -836,6 +874,17 @@ where
         amount = offered.amount,
         "payment settled"
     );
+    if let Some(report) = report.as_mut() {
+        let tx_hash = tx_hash(&settlement.transaction);
+        let payer = settlement.payer.clone();
+        report.add(Kind::Settled, |data| {
+            data.tx_hash = tx_hash;
+            if let Some(payer) = payer {
+                data.payer = payer;
+            }
+        });
+    }
+    drop(report);
     let mut paid = Response::from_parts(parts, body);
     paid.headers_mut()
         .insert(PAYMENT_RESPONSE, encode(&settlement));
@@ -926,6 +975,94 @@ fn refused(settlement: &SettleResponse) -> bool {
         Some("invalid_transaction_state") => true,
         _ => settlement.transaction.is_empty(),
     }
+}
+
+/// A payment's events, sent together when it's dropped: `accepted`, then its outcome if one is
+/// added.
+struct Report<'a> {
+    sender: &'a EventSender,
+    key: String,
+    data: EventData,
+    events: Vec<PaymentEvent>,
+}
+
+impl<'a> Report<'a> {
+    fn accepted(
+        events: &EventReporting<'a>,
+        payment_key: &str,
+        offered: &PaymentRequirements,
+        payer: String,
+    ) -> Self {
+        let data = EventData {
+            endpoint_slug: events.endpoint_slug.to_owned(),
+            rule_id: events.rule_id.map(str::to_owned),
+            policy_version: Some(events.policy_version),
+            route: events.route.clone(),
+            method: events.method.clone(),
+            scheme: offered.scheme.clone(),
+            network: offered.network.clone(),
+            asset: offered.asset.clone(),
+            amount: offered.amount.clone(),
+            payer,
+            pay_to: offered.pay_to.clone(),
+            tx_hash: None,
+            failure_reason: None,
+        };
+        let mut report = Self {
+            sender: events.sender,
+            key: payment_key.to_owned(),
+            data,
+            events: Vec::new(),
+        };
+        report.add(Kind::Accepted, |_| {});
+        report
+    }
+
+    /// Adds an event: the accepted one's data, as `edit` changes it.
+    fn add(&mut self, kind: Kind, edit: impl FnOnce(&mut EventData)) {
+        let mut data = self.data.clone();
+        edit(&mut data);
+        let event = PaymentEvent::new(kind, &self.key, std::time::SystemTime::now(), data);
+        self.events.push(event);
+    }
+}
+
+impl Drop for Report<'_> {
+    fn drop(&mut self) {
+        let events = std::mem::take(&mut self.events);
+        if !events.is_empty() {
+            self.sender.send(events);
+        }
+    }
+}
+
+/// Whether a refused settlement says only that another copy of the payment (the same signed
+/// payment, sent twice) got to the facilitator first: `already_settled`; the Radius
+/// facilitator's `Settlement in progress`, while it settles the other copy and hasn't broadcast
+/// yet; or `… nonce already used`, once the other copy's transaction spent the nonce. The SDK
+/// reads them the same way.
+fn refused_for_another_copy(reason: &str) -> bool {
+    reason == "already_settled"
+        || reason == "Settlement in progress"
+        || reason.to_ascii_lowercase().ends_with("nonce already used")
+}
+
+/// A transaction as the events service takes it: a 32-byte hash, or none.
+fn tx_hash(transaction: &str) -> Option<String> {
+    let hex = transaction.strip_prefix("0x")?;
+    (hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| transaction.to_owned())
+}
+
+/// The payer a payload names: its Permit2 owner, else its EIP-3009 payer.
+fn payer_of(payload: &Value) -> Option<String> {
+    [
+        "/payload/permit2Authorization/from",
+        "/payload/authorization/from",
+    ]
+    .iter()
+    .find_map(|pointer| payload.pointer(pointer).and_then(Value::as_str))
+    .map(str::to_owned)
 }
 
 /// A 503 without payment terms for a payment whose settlement didn't conclude, with the

@@ -46,6 +46,9 @@ then forward the upgrade with hyper's `on_upgrade` on both sides and copy bytes.
 
 ## Smaller
 
+- Payment events wait in memory until they're sent, so a crash, or a shutdown that outlasts its
+  25 seconds, loses them, and those payments stay pending until the platform reconciles them.
+  Keep the queue in the shared store once there is one.
 - The signed-terms check (`PaymentRequirements::signed_mismatch`) reads `authorization.to` as
   the recipient, which holds for EIP-3009 but not for Stablecoin.xyz's `erc2612` method, where
   it's the settlement wallet. Apply the `authorization` branch only when `assetTransferMethod`
@@ -62,5 +65,6 @@ then forward the upgrade with hyper's `on_upgrade` on both sides and copy bytes.
 ## Elsewhere
 
 - `radius-platform`: the gate standard amendment (no-policy default, settlement outcomes,
-  claim keys) is in review; the platform SDK then needs the same settlement semantics and
-  Permit2 claim keys.
+  claim keys) is in review; the platform SDK then needs the same settlement semantics. It already
+  keys payments as `claim::payment_id` does, Permit2 included, for payment events (radius-platform
+  #366).

@@ -7,6 +7,7 @@ pub mod config;
 pub mod counters;
 pub mod error;
 pub mod eval;
+pub mod events;
 pub mod gate;
 pub mod pages;
 pub mod policy;

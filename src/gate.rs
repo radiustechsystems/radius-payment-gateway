@@ -6,20 +6,24 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
+use domain::matching::{HttpMethod, MethodMatch};
 use http::header::{HeaderName, HeaderValue, SET_COOKIE};
 use http::{Request, StatusCode};
-use policy::eval::{Decision, Outcome};
+use policy::Compiled;
+use policy::compiled::CompiledEndpoint;
+use policy::eval::{self as policy_eval, Decision, Outcome};
 use tracing::Instrument;
 
 use crate::config::NoPolicy;
 use crate::counters::{ClaimGuard, CounterStore, TicketStore};
 use crate::error::error_response;
 use crate::eval;
+use crate::events::EventSender;
 use crate::pages::Pages;
 use crate::policy::PolicyHandle;
 use crate::proxy::{Upstream, UpstreamError};
 use crate::ticket;
-use crate::x402::{self, Charge, ChargeContext, FacilitatorClient};
+use crate::x402::{self, Charge, ChargeContext, EventReporting, FacilitatorClient};
 
 pub struct Gate {
     pub policy: Arc<PolicyHandle>,
@@ -31,6 +35,8 @@ pub struct Gate {
     pub facilitator: Arc<FacilitatorClient>,
     pub pages: Arc<Pages>,
     pub payments: PaymentSettings,
+    /// Reports payment events, when `--events-url` is set.
+    pub events: Option<Arc<EventSender>>,
 }
 
 /// The gate's side of a payment (gate standard, section 6).
@@ -185,6 +191,18 @@ impl Gate {
                     brand_url: self.payments.brand_url.as_deref(),
                     tickets: &self.tickets,
                     ticket_ttl: self.payments.ticket_ttl,
+                    events: self.events.as_deref().and_then(|sender| {
+                        let endpoint =
+                            paid_endpoint(compiled, decision.rule.as_deref(), &described)?;
+                        Some(EventReporting {
+                            sender,
+                            endpoint_slug: &endpoint.slug,
+                            route: endpoint.path.to_string(),
+                            rule_id: decision.rule.as_deref(),
+                            policy_version: compiled.version,
+                            method: described.method.clone(),
+                        })
+                    }),
                 };
                 let (response, outcome) = x402::charge(&context, &charge, request, |request| {
                     self.forward(request, peer)
@@ -203,6 +221,39 @@ impl Gate {
             Err(error) => upstream_failed(error),
         }
     }
+}
+
+/// The endpoint a charge's payment counts for: the deciding rule's, or, for a top-level rule
+/// (which names none), the endpoint the request falls under, the first endpoint rule whose
+/// method and path match it, as rules are ordered most specific route first. That's the endpoint
+/// pricing.md prices the request under. None for a request no endpoint covers, which the events
+/// service can't attribute. The platform SDK attributes payments the same way.
+fn paid_endpoint<'p>(
+    compiled: &'p Compiled,
+    rule: Option<&str>,
+    request: &policy_eval::Request,
+) -> Option<&'p CompiledEndpoint> {
+    let rule = rule?;
+    if let Some(endpoint) = compiled
+        .rules
+        .iter()
+        .find(|candidate| candidate.id == rule)
+        .and_then(|candidate| candidate.matcher.endpoint.as_ref())
+    {
+        return Some(endpoint);
+    }
+    compiled
+        .rules
+        .iter()
+        .filter_map(|candidate| candidate.matcher.endpoint.as_ref())
+        .find(|endpoint| {
+            let method = match &endpoint.methods {
+                MethodMatch::Any => true,
+                MethodMatch::Only(methods) => HttpMethod::parse(&request.method)
+                    .is_some_and(|method| methods.contains(&method)),
+            };
+            method && endpoint.path.matches(&request.path)
+        })
 }
 
 /// Adds the decision's headers (`RateLimit-*`, `Retry-After`) to a response.
