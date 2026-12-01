@@ -3,3 +3,4 @@
 
 pub mod catalog;
 pub mod micros;
+pub mod settleable;

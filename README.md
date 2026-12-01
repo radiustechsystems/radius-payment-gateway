@@ -15,19 +15,21 @@ client ── https ──▶ nginx ── http ──▶ radius-gateway ── 
 
 It implements the platform's [gate standard](https://github.com/radiustechsystems/radius-platform/blob/main/docs/gates/standard.md)
 and embeds the platform's reference evaluator (`crates/policy`), so matching, limits and
-decisions are the reference implementation. Accepted policy formats: `radius.policy/0.1` and
-`radius.policy/0.2` (logged at startup).
+decisions are the reference implementation. Accepted policy formats: `radius.policy/0.1`, `0.2` and
+`0.3` (logged at startup).
 
 ## What it does with a request
 
 1. Reads the policy in force (lock-free; fetched in the background, never while handling a
    request).
-2. Selects the first rule whose `match` holds, counts the request against the rule's rate limit
+2. If the policy takes API keys and the request carries one, asks your auth service whose it is
+   (see "API keys"). A refused key gets `401 invalid_credentials` and goes no further.
+3. Selects the first rule whose `match` holds, counts the request against the rule's rate limit
    and free quota, and decides. HEAD is evaluated as GET.
-3. `allow`: forwards to the upstream, streaming both ways, with `RateLimit-*` headers when the
+4. `allow`: forwards to the upstream, streaming both ways, with `RateLimit-*` headers when the
    rule has a limit. `deny`: answers the rule's status with `{"code": …}`. Unmatched requests get
    `defaults.unmatched`.
-4. `charge`: answers `402` with a `PAYMENT-REQUIRED` challenge. A retry carrying
+5. `charge`: answers `402` with a `PAYMENT-REQUIRED` challenge. A retry carrying
    `PAYMENT-SIGNATURE` is matched against the offer, claimed against replay, verified with the
    option's facilitator, forwarded, and settled after a 2xx. The response carries
    `PAYMENT-RESPONSE`. An upstream error is never charged, and a payment whose request ends
@@ -112,6 +114,8 @@ Error responses are JSON `{"code": "…", "message": "…"}`:
 | --- | --- | --- |
 | `PAYMENT-SIGNATURE` isn't a base64 JSON payload | 400 | `invalid_payment` |
 | Percent-decoding the path would select another rule | 400 | `ambiguous_path` |
+| An API key the auth service refused | 401 | `invalid_credentials` |
+| No API key, where the policy neither charges nor lets callers without one through | 401 | `key_required` |
 | Payment required, or a payment that wasn't accepted / named another resource / didn't verify / was refused at settlement | 402 | (the body is the x402 challenge, with `error`) |
 | Unmatched request under `unmatched: deny` | 403 | `no_matching_rule` |
 | Over a rate limit | 429 | `rate_limited` |
@@ -120,6 +124,34 @@ Error responses are JSON `{"code": "…", "message": "…"}`:
 | Settlement's outcome unknown: `settlement_pending`, a failure other than `invalid_transaction_state` that names a transaction, or no verdict from `/settle` (timeout, 5xx, redirect). The content is withheld, the payment stays claimed, `PAYMENT-RESPONSE` carries the transaction when there is one, and a repeat of the payment gets the same answer | 503 | `settlement_unknown` |
 | No policy ever loaded, under `NO_POLICY=deny` (the default) | 503 | `policy_unavailable` |
 | The claim store failed | 503 | `payment_unavailable` |
+| The auth service didn't answer, or answered other than 2xx, 401 or 403 | 503 | `auth_unavailable` |
+
+## API keys
+
+A `radius.policy/0.3` policy can let callers send an API key instead of paying: its rules match
+on whether the caller was identified (`match.caller`), and `defaults.caller` says which header
+keys go in. Only you can tell a good key, so the gateway asks your auth service, at
+`--auth-url`, the way nginx's `auth_request` does:
+
+- For a request with a key in that header, the gateway sends `GET <auth-url>` with the header
+  as the caller sent it (`Authorization: Bearer sk_…`). A request without a key, or with a
+  payment in `Authorization` (`Payment …`), isn't sent.
+- `2xx` accepts the key. The caller's ID is the `x-caller-id` response header
+  (`--auth-caller-header`), or a hash of the key without one; `key: caller` limits count by it.
+  The gateway passes the ID to your API in `X-Radius-Caller`, and drops any `X-Radius-Caller` a
+  client sends, so your API can rely on it.
+- `401` or `403` refuses it: the caller gets `401 invalid_credentials`, isn't counted or charged,
+  and learns the key is wrong instead of paying.
+- Anything else, a redirect, or no answer within `--auth-timeout` gets `503 auth_unavailable`.
+
+Answers are cached by the key's SHA-256 for `--auth-cache-ttl`, so a revoked key keeps working
+until then. The key itself still reaches your API in its header. The URL lives in the
+gateway's configuration rather than the policy, so access to the platform account can't send
+your customers' keys elsewhere.
+
+Without `--auth-url` the gateway has no callers: rules for callers with a key never match, and
+`key: caller` limits count by IP. Keyholders pay like everyone else, and get `401 key_required`
+where the policy charges no one.
 
 ## Running it
 
@@ -148,6 +180,10 @@ Every setting is a flag or an environment variable; flags win.
 | `--export-pages` | | | Write the built-in page files to a directory and exit |
 | `--brand` | `BRAND` | | A name shown at the top of the payment page |
 | `--brand-url` | `BRAND_URL` | | Where the brand name links to |
+| `--auth-url` | `AUTH_URL` | | Your auth service, for policies that take API keys (see "API keys") |
+| `--auth-caller-header` | `AUTH_CALLER_HEADER` | `x-caller-id` | The auth service's response header with the caller's ID |
+| `--auth-timeout` | `AUTH_TIMEOUT` | `2s` | |
+| `--auth-cache-ttl` | `AUTH_CACHE_TTL` | `60s` | How long an answer about a key is reused; `0` asks every time |
 | `--log-filter` | `RUST_LOG` | `info,radius_gateway=debug` | |
 | `--log-format` | `LOG_FORMAT` | `text` | `text` or `json` |
 
@@ -239,6 +275,8 @@ are never logged.
   `allow` rule for preflight routes if browsers call the API directly.
 - `radius.policy/0.2` agent rules (`match.agent`) never match: the gateway has no way to verify
   an agent's identity yet.
+- API keys are only verified with `--auth-url` (see "API keys"). The auth service is asked by
+  `GET` with the key's header alone, so it can't answer differently by path.
 
 ## Development
 

@@ -86,6 +86,27 @@ pub struct Config {
     #[arg(long, env = "PUBLIC_URL", value_parser = parse_origin_with_prefix)]
     pub public_url: Option<String>,
 
+    /// The seller's auth service, for policies that let callers send an API key
+    /// (`radius.policy/0.3`). The gateway sends it each key in a `GET` and caches the answer: a
+    /// `2xx` is a caller, a `401` or `403` a refused key. Without it, keys aren't verified and
+    /// callers who send one are treated as callers without one.
+    #[arg(long, env = "AUTH_URL", value_parser = parse_http_url)]
+    pub auth_url: Option<String>,
+
+    /// The auth service's response header that holds the caller's ID. Without it in an answer,
+    /// the caller is identified by a hash of the key.
+    #[arg(long, env = "AUTH_CALLER_HEADER", default_value = "x-caller-id", value_parser = parse_header_name)]
+    pub auth_caller_header: http::HeaderName,
+
+    /// How long to wait for the auth service. A request it doesn't answer in time gets
+    /// `503 auth_unavailable`.
+    #[arg(long, env = "AUTH_TIMEOUT", default_value = "2s", value_parser = parse_duration)]
+    pub auth_timeout: Duration,
+
+    /// How long the auth service's answer about a key is reused. `0` asks every time.
+    #[arg(long, env = "AUTH_CACHE_TTL", default_value = "60s", value_parser = parse_duration)]
+    pub auth_cache_ttl: Duration,
+
     /// What to do with requests while no policy has ever been loaded (gate standard,
     /// `failure.no_policy`): pass them through, or answer 503 `policy_unavailable`.
     #[arg(long, env = "NO_POLICY", value_enum, default_value_t = NoPolicy::Deny, ignore_case = true)]
@@ -244,6 +265,11 @@ fn parse_http_url(value: &str) -> Result<String, String> {
         return Err("must be an http:// or https:// URL".to_owned());
     }
     Ok(url.to_owned())
+}
+
+fn parse_header_name(value: &str) -> Result<http::HeaderName, String> {
+    http::HeaderName::from_bytes(value.trim().as_bytes())
+        .map_err(|_| "must be an HTTP header name".to_owned())
 }
 
 /// The upstream as a URI with a scheme and an authority: `host:port` gets `http://`.

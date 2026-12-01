@@ -12,7 +12,11 @@ use uuid::Uuid;
 use crate::x402::domains;
 
 /// The `schema` values this gateway enforces. A document naming another is refused.
-pub const ACCEPTED_SCHEMAS: &[&str] = &["radius.policy/0.1", "radius.policy/0.2"];
+pub const ACCEPTED_SCHEMAS: &[&str] = &[
+    "radius.policy/0.1",
+    "radius.policy/0.2",
+    "radius.policy/0.3",
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum InvalidPolicy {
@@ -38,7 +42,13 @@ pub struct Validated {
     pub warnings: Vec<String>,
 }
 
-pub fn validate(body: &[u8], expected_project: Uuid) -> Result<Validated, InvalidPolicy> {
+/// `identifies` says whether the gateway verifies callers' keys (`--auth-url`); without it,
+/// rules and limits for callers are warned about.
+pub fn validate(
+    body: &[u8],
+    expected_project: Uuid,
+    identifies: bool,
+) -> Result<Validated, InvalidPolicy> {
     let value: Value =
         serde_json::from_slice(body).map_err(|error| InvalidPolicy::NotJson(error.to_string()))?;
     // Checked first, so a future version is reported as such rather than as a parse error.
@@ -93,6 +103,21 @@ pub fn validate(body: &[u8], expected_project: Uuid) -> Result<Validated, Invali
         if rule.matcher.agent.is_some() {
             warnings.push(format!(
                 "{at}: matches on agent, which this gateway can't verify, so the rule never matches"
+            ));
+        }
+        if !identifies && rule.matcher.caller.is_some_and(|caller| caller.identified) {
+            warnings.push(format!(
+                "{at}: matches callers with an API key, which this gateway can't verify without --auth-url, so the rule never matches"
+            ));
+        }
+        if !identifies
+            && [rule.rate_limit, rule.free_quota]
+                .iter()
+                .flatten()
+                .any(|limit| limit.key == LimitKey::Caller)
+        {
+            warnings.push(format!(
+                "{at}: counts by caller, which this gateway can't verify without --auth-url, so it counts by IP"
             ));
         }
         if [rule.rate_limit, rule.free_quota]
@@ -160,6 +185,7 @@ mod tests {
         validate(
             &serde_json::to_vec(value).unwrap(),
             PROJECT.parse().unwrap(),
+            false,
         )
     }
 
@@ -209,6 +235,32 @@ mod tests {
         let mut doc = document(serde_json::json!([]));
         doc["brand_new_field"] = true.into();
         assert!(matches!(run(&doc), Err(InvalidPolicy::UnknownField(_))));
+    }
+
+    #[test]
+    fn accepts_callers_and_warns_they_cant_be_verified() {
+        let mut doc = document(serde_json::json!([{
+            "uid": "01a1c163-8a2c-765b-8cb1-2effb614f243",
+            "id": "keyholders",
+            "match": { "caller": { "identified": true } },
+            "rate_limit": { "key": "caller", "quota": 30, "window_s": 60 },
+            "action": { "type": "allow" }
+        }]));
+        doc["schema"] = "radius.policy/0.3".into();
+        doc["defaults"]["caller"] =
+            serde_json::json!({ "header": "authorization", "scheme": "bearer" });
+        let validated = run(&doc).unwrap();
+        assert_eq!(validated.warnings.len(), 2, "{:?}", validated.warnings);
+        assert!(
+            validated.warnings[0].contains("API key"),
+            "{:?}",
+            validated.warnings
+        );
+        assert!(
+            validated.warnings[1].contains("counts by caller"),
+            "{:?}",
+            validated.warnings
+        );
     }
 
     #[test]

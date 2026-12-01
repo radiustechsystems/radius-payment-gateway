@@ -3,7 +3,10 @@
 //! change to the renderer.
 
 use super::escape::{code_span, escape};
-use super::{BaseUrlLine, Catalog, Limit, Listing, PaymentOption, QuotaKey, format_usd};
+use super::{
+    ApiKey, BaseUrlLine, Catalog, Charge, Fallback, Limit, Listing, Outcome, PaymentOption,
+    PriceTier, QuotaKey, TipsListing, format_usd,
+};
 use crate::matching::route_label;
 use crate::pricing::catalog::Mode;
 
@@ -55,6 +58,10 @@ pub const CATALOG_FIELDS: &[Field<Catalog>] = &[
         value: |catalog| payment(&catalog.payment),
     },
     Field {
+        label: "API key instead of payment",
+        value: |catalog| catalog.api_key.as_ref().map(|key| Text::Code(api_key(key))),
+    },
+    Field {
         label: "Mode",
         value: |catalog| match catalog.mode {
             Mode::Test => Some(Text::Literal("test (no real money)")),
@@ -63,46 +70,92 @@ pub const CATALOG_FIELDS: &[Field<Catalog>] = &[
     },
 ];
 
-/// The lines of each endpoint's section.
-pub const LISTING_FIELDS: &[Field<Listing>] = &[
+/// The lines of each endpoint's section, before its tiers.
+pub const LISTING_FIELDS: &[Field<Listing>] = &[Field {
+    label: "Request",
+    value: |listing| Some(Text::Code(request(listing))),
+}];
+
+const PRICE: Field<PriceTier> = Field {
+    label: "Price",
+    value: |tier| tier.as_charge().map(|charge| Text::Escaped(price(charge))),
+};
+const FREE: Field<PriceTier> = Field {
+    label: "Free",
+    value: |tier| {
+        let charge = tier.as_charge()?;
+        charge
+            .free_quota
+            .map(|quota| Text::Escaped(limit(quota, &charge.shared_with)))
+    },
+};
+const RATE_LIMIT: Field<PriceTier> = Field {
+    label: "Rate limit",
+    // Beyond it requests are refused with `429`, paid or not; the file's intro says so.
+    value: |tier| {
+        let charge = tier.as_charge()?;
+        charge
+            .rate_limit
+            .map(|rate| Text::Escaped(limit(rate, &charge.shared_with)))
+    },
+};
+const PAYMENT: Field<PriceTier> = Field {
+    label: "Payment",
+    // Empty where it's the catalog's (see `Catalog::new`).
+    value: |tier| payment(&tier.as_charge()?.payment),
+};
+
+/// The lines of an endpoint with one charge, for everyone.
+pub const TIER_FIELDS: &[Field<PriceTier>] = &[PRICE, FREE, RATE_LIMIT, PAYMENT];
+
+/// What a tier adds under its own line when an endpoint has several.
+pub const TIER_DETAIL_FIELDS: &[Field<PriceTier>] = &[FREE, RATE_LIMIT, PAYMENT];
+
+/// `x-api-key: <key>`, or `authorization: Bearer <key>` with a scheme. Header names are
+/// case-insensitive; the scheme is capitalized as RFC 9110 writes it.
+fn api_key(key: &ApiKey) -> String {
+    match &key.scheme {
+        None => format!("{}: <key>", key.header),
+        Some(scheme) => {
+            let mut chars = scheme.chars();
+            let scheme: String = chars
+                .next()
+                .map(|first| first.to_ascii_uppercase().to_string() + chars.as_str())
+                .unwrap_or_default();
+            format!("{}: {scheme} <key>", key.header)
+        }
+    }
+}
+
+/// The lines of a catalog's tips section.
+pub const TIPS_FIELDS: &[Field<TipsListing>] = &[
     Field {
         label: "Request",
-        value: |listing| Some(Text::Code(request(listing))),
+        value: |tips| Some(Text::Code(format!("POST {}?amount=<USD>", tips.path))),
     },
     Field {
-        label: "Price",
-        value: |listing| {
+        label: "Amount",
+        value: |tips| {
             Some(Text::Escaped(format!(
-                "{} / request",
-                format_usd(listing.price)
+                "your choice from {} to {}; {} without one",
+                format_usd(tips.min),
+                format_usd(tips.max),
+                format_usd(tips.suggested)
             )))
         },
     },
     Field {
-        label: "Who pays",
-        value: |listing| listing.agents.clone().map(Text::Escaped),
+        label: "Terms",
+        value: |tips| Some(Text::Code(format!("GET {}", tips.path))),
     },
     Field {
-        label: "Free",
-        value: |listing| {
-            listing
-                .free_quota
-                .map(|quota| Text::Escaped(limit(quota, &listing.shared_with)))
-        },
-    },
-    Field {
-        label: "Rate limit",
-        // Beyond it requests are refused with `429`, paid or not; the file's intro says so.
-        value: |listing| {
-            listing
-                .rate_limit
-                .map(|rate| Text::Escaped(limit(rate, &listing.shared_with)))
-        },
+        label: "Note",
+        value: |tips| Some(Text::Escaped(tips.description.clone())),
     },
     Field {
         label: "Payment",
-        // Empty where it's the catalog's (see `Catalog::new`).
-        value: |listing| payment(&listing.payment),
+        // Empty where it's the catalog's (see `Catalog::with_tips`).
+        value: |tips| payment(&tips.payment),
     },
 ];
 
@@ -111,16 +164,56 @@ fn request(listing: &Listing) -> String {
     route_label(&listing.methods, &listing.path)
 }
 
-/// `x402, SBC on Radius`, or `x402, SBC on Radius or USDC on Base`.
+/// `$0.001 / request`.
+fn price(charge: &Charge) -> String {
+    format!("{} / request", format_usd(charge.price))
+}
+
+/// What a tier's callers get, in words: `$0.001 / request`, `free` or `refused`.
+pub(super) fn outcome(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Charge(charge) => price(charge),
+        Outcome::Free => "free".to_owned(),
+        Outcome::Refused => "refused".to_owned(),
+    }
+}
+
+/// What callers no tier matches get, in words.
+pub(super) fn fallback(fallback: Fallback) -> &'static str {
+    match fallback {
+        Fallback::Free => "free",
+        Fallback::Refused => "refused",
+    }
+}
+
+/// `x402 on Radius with SBC`, or, grouped by network in the options' order, `x402 on Radius with
+/// SBC, on Base with USDC or SBC, or on Tempo with OpenUSD (OUSD)`.
 fn payment(options: &[PaymentOption]) -> Option<Text> {
     if options.is_empty() {
         return None;
     }
-    let options: Vec<String> = options
+    let mut networks: Vec<(&str, Vec<&str>)> = Vec::new();
+    for option in options {
+        match networks
+            .iter_mut()
+            .find(|(network, _)| *network == option.network)
+        {
+            Some((_, tokens)) if tokens.contains(&option.token.as_str()) => {}
+            Some((_, tokens)) => tokens.push(&option.token),
+            None => networks.push((&option.network, vec![&option.token])),
+        }
+    }
+    let parts: Vec<String> = networks
         .iter()
-        .map(|option| format!("{} on {}", option.token, option.network))
+        .map(|(network, tokens)| format!("on {network} with {}", tokens.join(" or ")))
         .collect();
-    Some(Text::Escaped(format!("x402, {}", options.join(" or "))))
+    let text = match parts.as_slice() {
+        [one] => one.clone(),
+        [first, second] => format!("{first} or {second}"),
+        [all @ .., last] => format!("{}, or {last}", all.join(", ")),
+        [] => unreachable!("no options"),
+    };
+    Some(Text::Escaped(format!("x402 {text}")))
 }
 
 /// Most other endpoints a shared free quota names; more are counted instead.
