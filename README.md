@@ -10,7 +10,8 @@ HTTP transport, the `exact` scheme).
 client ── https ──▶ nginx ── http ──▶ radius-gateway ── http ──▶ your API
                                           │
                                           ├── polls  platform-api.radiustech.xyz  (compiled policy)
-                                          └── calls  the policy's facilitator     (/verify, /settle)
+                                          ├── calls  the policy's facilitator     (/verify, /settle)
+                                          └── posts  events.api.radiustech.xyz    (payment events, opt-in)
 ```
 
 It implements the platform's [gate standard](https://github.com/radiustechsystems/radius-platform/blob/main/docs/gates/standard.md)
@@ -133,9 +134,10 @@ Every setting is a flag or an environment variable; flags win.
 | `--upstream-timeout` | `UPSTREAM_TIMEOUT` | `30s` | Time to the upstream's response headers, and again to the buffered part of a paid response's body |
 | `--upstream-connect-timeout` | `UPSTREAM_CONNECT_TIMEOUT` | `5s` | |
 | `--platform-api-url` | `PLATFORM_API_URL` | `https://platform-api.radiustech.xyz` | |
-| `--platform-api-key` | `PLATFORM_API_KEY` | required | An organization API key with `endpoints:read` |
+| `--platform-api-key` | `PLATFORM_API_KEY` | required | The project's connector key, which the platform generates for gates. An organization API key with `endpoints:read` works too, and needs `events:write` to report payment events |
 | `--organization-id` | `ORGANIZATION_ID` | required | `org_…` |
 | `--project-id` | `PROJECT_ID` | required | The project whose policy is enforced |
+| `--events-url` | `EVENTS_URL` | | The events service, `https://events.api.radiustech.xyz`. When set, paid requests report their payments there (see "Payment events") |
 | `--poll-interval` | `POLL_INTERVAL` | `30s` | How often to ask for a newer policy (at least `1s`) |
 | `--startup-policy-wait` | `STARTUP_POLICY_WAIT` | `5s` | How long startup waits for the first policy. Until one loads, a failed fetch is retried after 1s, doubling up to 15s |
 | `--public-url` | `PUBLIC_URL` | | The URL buyers reach you at (`https://api.example.com`), the base of `resource.url` in challenges. Set it in production |
@@ -157,6 +159,38 @@ PLATFORM_API_KEY=sk_… ORGANIZATION_ID=org_… PROJECT_ID=… \
 PUBLIC_URL=https://api.example.com \
 radius-gateway
 ```
+
+### Payment events
+
+With `--events-url` set, each paid request reports what happened to its payment to the
+platform's events service, so the seller's earnings show in the Merchant Console. They go out with
+`--platform-api-key`. These are the same events the platform SDK reports, with the same ids and
+payment keys, so a payment counts once whichever gate takes it.
+
+| What happened | Events |
+| --- | --- |
+| Verified, the upstream answered 2xx, and settled | `accepted`, then `settled` with the transaction hash |
+| The facilitator refused the settlement, or its transaction reverted | `accepted`, then `failed` with the reason |
+| The outcome is unknown (`settlement_unknown` above) | `accepted` only: the payment stays pending until the platform reconciles it |
+| Refused because another copy of the payment got there first (`already_settled`, `Settlement in progress`, `… nonce already used`) | `accepted` only, the same event as the other copy's, which reports its own outcome |
+| No payment, a refused one, a repeat the claim store refused, or an upstream answer that isn't 2xx | none: nothing was charged |
+
+- **Off the request path.** A request queues its events and moves on. A background task sends
+  them in batches of up to 100. If the queue fills up (10,000 events), new events are dropped
+  with a warning.
+- **Retries.** A 408, 429, 5xx or network error is retried, up to 5 attempts within 25 seconds,
+  with jittered backoff that honours `Retry-After`. Each attempt times out after 5 seconds. Other
+  answers, such as a key without `events:write`, aren't retried. Events still undelivered, and
+  events the service refused, are logged as errors.
+- **Safe to resend.** An event's id is a UUIDv5 of its payment key and type, and the events
+  service records each id once.
+- **On shutdown** the gateway sends what's queued, waiting up to 25 seconds.
+- **Endpoints only.** A payment counts for the deciding rule's endpoint. For a top-level rule,
+  it counts for the endpoint the request falls under. A charge for a request no endpoint covers
+  isn't reported.
+
+Requests to the platform API, the facilitator and the events service carry
+`User-Agent: radius-gateway/<version>`.
 
 ### Docker
 

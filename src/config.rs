@@ -49,7 +49,8 @@ pub struct Config {
     )]
     pub platform_api_url: String,
 
-    /// An organization API key with `endpoints:read`.
+    /// The project's connector key (the platform generates it for the gateway), or an
+    /// organization API key with `endpoints:read`, and `events:write` to report payment events.
     #[arg(
         long,
         env = "PLATFORM_API_KEY",
@@ -69,6 +70,12 @@ pub struct Config {
     /// The project whose policy this gateway enforces.
     #[arg(long, env = "PROJECT_ID", required_unless_present = "export_pages")]
     pub project_id: Option<Uuid>,
+
+    /// The Radius Platform events service, e.g. `https://events.api.radiustech.xyz`. When set,
+    /// each paid request reports what happened to its payment there, with `--platform-api-key`,
+    /// so the seller's earnings show in the Merchant Console. Off when unset.
+    #[arg(long, env = "EVENTS_URL", value_parser = parse_origin_with_prefix)]
+    pub events_url: Option<String>,
 
     /// How often to ask the platform for a newer policy. The gate standard allows 1s at most; 30
     /// to 60 seconds is right for most deployments.
