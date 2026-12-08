@@ -144,6 +144,12 @@ keys go in. Only you can tell a good key, so the gateway asks your auth service,
   and learns the key is wrong instead of paying.
 - Anything else, a redirect, or no answer within `--auth-timeout` gets `503 auth_unavailable`.
 
+You don't need a separate auth service. Any endpoint of your API that checks the key and does
+nothing else will do: one that answers `2xx` for a good key and `401` for a bad one, such as
+`GET /v1/me`. Point `--auth-url` at your API directly (for example,
+`http://api:8080/v1/me`), not through the gateway. Without a caller-ID header in its answer,
+callers are identified by a hash of their key.
+
 Answers are cached by the key's SHA-256 for `--auth-cache-ttl`, so a revoked key keeps working
 until then. The key itself still reaches your API in its header. The URL lives in the
 gateway's configuration rather than the policy, so access to the platform account can't send
