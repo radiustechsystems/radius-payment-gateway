@@ -1,0 +1,417 @@
+{
+  "description": "radius.policy/0.3: rules that match on whether the identify hook verified the caller (match.caller), and where callers send their credential (defaults.caller). The identify hook's result is the request's caller; expected.credential is what the gate hands it.",
+  "policy": {
+    "schema": "radius.policy/0.3",
+    "version": 4,
+    "project_id": "0199b3c2-7d4e-7a10-9b2f-3c4d5e6f7a8c",
+    "generated_at": "2026-11-19T12:00:00Z",
+    "mode": "production",
+    "defaults": {
+      "unmatched": "allow",
+      "failure": {
+        "no_policy": "allow",
+        "counter_error": "within"
+      },
+      "client_ip": "remote_addr",
+      "headers": {
+        "ratelimit": true,
+        "retry_after": true
+      },
+      "caller": {
+        "header": "authorization",
+        "scheme": "bearer"
+      }
+    },
+    "rules": [
+      {
+        "uid": "00000000-0000-4000-8000-000000000001",
+        "id": "keyholders",
+        "match": {
+          "caller": {
+            "identified": true
+          }
+        },
+        "rate_limit": {
+          "key": "caller",
+          "quota": 3,
+          "window_s": 60
+        },
+        "action": {
+          "type": "allow"
+        }
+      },
+      {
+        "uid": "00000000-0000-4000-8000-000000000003",
+        "id": "search/pay",
+        "match": {
+          "endpoint": {
+            "slug": "search",
+            "methods": ["GET"],
+            "path": "/search"
+          }
+        },
+        "action": {
+          "type": "charge",
+          "price": "0.001",
+          "description": "Search",
+          "accepts": [
+            {
+              "scheme": "exact",
+              "network": "eip155:723487",
+              "asset": "0x33ad9e4BD16B69B5BFdED37D8B5D9fF9aba014Fb",
+              "decimals": 6,
+              "amount": "1000",
+              "pay_to": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+              "facilitator": "https://facilitator.radiustech.xyz",
+              "extra": {
+                "name": "Stable Coin",
+                "version": "1",
+                "assetTransferMethod": "eip3009"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "uid": "00000000-0000-4000-8000-000000000004",
+        "id": "_key_required",
+        "match": {
+          "endpoint": {
+            "slug": "_any",
+            "methods": ["GET", "POST", "PUT", "PATCH", "DELETE"],
+            "path": "/*"
+          },
+          "caller": {
+            "identified": false
+          }
+        },
+        "action": {
+          "type": "deny",
+          "status": 401,
+          "code": "key_required"
+        }
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "an identified caller gets the keyholders' rule, counted per caller",
+      "request": {
+        "method": "GET",
+        "path": "/search",
+        "now": 1760000000,
+        "client_ip": "198.51.100.7",
+        "caller": {
+          "id": "acct_42"
+        }
+      },
+      "counts": [1],
+      "expected": {
+        "counted": [
+          {
+            "rule": "keyholders",
+            "limit": "rate_limit",
+            "key": "00000000-0000-4000-8000-000000000001:rate:29333333:caller:acct_42",
+            "reset_s": 40
+          }
+        ],
+        "decision": {
+          "rule": "keyholders",
+          "type": "allow",
+          "headers": {
+            "RateLimit-Limit": "3",
+            "RateLimit-Remaining": "2",
+            "RateLimit-Reset": "40"
+          }
+        }
+      }
+    },
+    {
+      "name": "an identified caller past the keyholders' rate limit is refused, not charged",
+      "request": {
+        "method": "GET",
+        "path": "/search",
+        "now": 1760000000,
+        "client_ip": "198.51.100.7",
+        "caller": {
+          "id": "acct_42"
+        }
+      },
+      "counts": [4],
+      "expected": {
+        "counted": [
+          {
+            "rule": "keyholders",
+            "limit": "rate_limit",
+            "key": "00000000-0000-4000-8000-000000000001:rate:29333333:caller:acct_42",
+            "reset_s": 40
+          }
+        ],
+        "decision": {
+          "rule": "keyholders",
+          "type": "deny",
+          "status": 429,
+          "code": "rate_limited",
+          "headers": {
+            "RateLimit-Limit": "3",
+            "RateLimit-Remaining": "0",
+            "RateLimit-Reset": "40",
+            "Retry-After": "40"
+          }
+        }
+      }
+    },
+    {
+      "name": "a caller the identify hook didn't verify pays",
+      "request": {
+        "method": "GET",
+        "path": "/search",
+        "now": 1760000000,
+        "client_ip": "198.51.100.7"
+      },
+      "expected": {
+        "decision": {
+          "rule": "search/pay",
+          "type": "payment_required",
+          "price": "0.001",
+          "description": "Search",
+          "accepts": [
+            {
+              "scheme": "exact",
+              "network": "eip155:723487",
+              "asset": "0x33ad9e4BD16B69B5BFdED37D8B5D9fF9aba014Fb",
+              "decimals": 6,
+              "amount": "1000",
+              "pay_to": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+              "facilitator": "https://facilitator.radiustech.xyz",
+              "extra": {
+                "name": "Stable Coin",
+                "version": "1",
+                "assetTransferMethod": "eip3009"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "where the policy names a key header, a caller without a key that no rule decides gets 401",
+      "request": {
+        "method": "GET",
+        "path": "/feed",
+        "now": 1760000000,
+        "client_ip": "198.51.100.7"
+      },
+      "expected": {
+        "decision": {
+          "rule": "_key_required",
+          "type": "deny",
+          "status": 401,
+          "code": "key_required"
+        }
+      }
+    },
+    {
+      "name": "an identified caller gets the keyholders' rule where callers without a key are refused",
+      "request": {
+        "method": "GET",
+        "path": "/feed",
+        "now": 1760000000,
+        "client_ip": "198.51.100.7",
+        "caller": {
+          "id": "acct_7"
+        }
+      },
+      "counts": [3],
+      "expected": {
+        "counted": [
+          {
+            "rule": "keyholders",
+            "limit": "rate_limit",
+            "key": "00000000-0000-4000-8000-000000000001:rate:29333333:caller:acct_7",
+            "reset_s": 40
+          }
+        ],
+        "decision": {
+          "rule": "keyholders",
+          "type": "allow",
+          "headers": {
+            "RateLimit-Limit": "3",
+            "RateLimit-Remaining": "0",
+            "RateLimit-Reset": "40"
+          }
+        }
+      }
+    },
+    {
+      "name": "a path that's no endpoint needs a key too",
+      "request": {
+        "method": "GET",
+        "path": "/admin/export",
+        "now": 1760000000,
+        "client_ip": "198.51.100.7"
+      },
+      "expected": {
+        "decision": {
+          "rule": "_key_required",
+          "type": "deny",
+          "status": 401,
+          "code": "key_required"
+        }
+      }
+    },
+    {
+      "name": "a CORS preflight carries no key and isn't refused for it: it gets defaults.unmatched",
+      "request": {
+        "method": "OPTIONS",
+        "path": "/admin/export",
+        "now": 1760000000,
+        "client_ip": "198.51.100.7"
+      },
+      "expected": {
+        "decision": {
+          "rule": null,
+          "type": "allow"
+        }
+      }
+    },
+    {
+      "name": "the credential is the value after the scheme",
+      "request": {
+        "method": "GET",
+        "path": "/feed",
+        "now": 1760000000
+      },
+      "transport": {
+        "remote_addr": null,
+        "headers": {
+          "authorization": "Bearer sk_live_abc"
+        }
+      },
+      "expected": {
+        "credential": "sk_live_abc",
+        "decision": {
+          "rule": "_key_required",
+          "type": "deny",
+          "status": 401,
+          "code": "key_required"
+        }
+      }
+    },
+    {
+      "name": "the scheme compares without regard to case, and whitespace around the credential is dropped",
+      "request": {
+        "method": "GET",
+        "path": "/feed",
+        "now": 1760000000
+      },
+      "transport": {
+        "remote_addr": null,
+        "headers": {
+          "authorization": "  bEARER \t sk_live_abc  "
+        }
+      },
+      "expected": {
+        "credential": "sk_live_abc",
+        "decision": {
+          "rule": "_key_required",
+          "type": "deny",
+          "status": 401,
+          "code": "key_required"
+        }
+      }
+    },
+    {
+      "name": "a value with another scheme holds no credential: an MPP payment isn't an API key",
+      "request": {
+        "method": "GET",
+        "path": "/feed",
+        "now": 1760000000
+      },
+      "transport": {
+        "remote_addr": null,
+        "headers": {
+          "authorization": "Payment eyJjaGFsbGVuZ2UiOnt9fQ"
+        }
+      },
+      "expected": {
+        "credential": null,
+        "decision": {
+          "rule": "_key_required",
+          "type": "deny",
+          "status": 401,
+          "code": "key_required"
+        }
+      }
+    },
+    {
+      "name": "a scheme with nothing after it holds no credential",
+      "request": {
+        "method": "GET",
+        "path": "/feed",
+        "now": 1760000000
+      },
+      "transport": {
+        "remote_addr": null,
+        "headers": {
+          "authorization": "Bearer"
+        }
+      },
+      "expected": {
+        "credential": null,
+        "decision": {
+          "rule": "_key_required",
+          "type": "deny",
+          "status": 401,
+          "code": "key_required"
+        }
+      }
+    },
+    {
+      "name": "a scheme that only starts like it isn't it",
+      "request": {
+        "method": "GET",
+        "path": "/feed",
+        "now": 1760000000
+      },
+      "transport": {
+        "remote_addr": null,
+        "headers": {
+          "authorization": "Bearerish sk_live_abc"
+        }
+      },
+      "expected": {
+        "credential": null,
+        "decision": {
+          "rule": "_key_required",
+          "type": "deny",
+          "status": 401,
+          "code": "key_required"
+        }
+      }
+    },
+    {
+      "name": "no header, no credential",
+      "request": {
+        "method": "GET",
+        "path": "/feed",
+        "now": 1760000000
+      },
+      "transport": {
+        "remote_addr": null,
+        "headers": {
+          "x-api-key": "sk_live_abc"
+        }
+      },
+      "expected": {
+        "credential": null,
+        "decision": {
+          "rule": "_key_required",
+          "type": "deny",
+          "status": 401,
+          "code": "key_required"
+        }
+      }
+    }
+  ]
+}

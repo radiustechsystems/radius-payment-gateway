@@ -12,6 +12,8 @@ use alloy_chains::{Chain, NamedChain};
 use alloy_primitives::{Address, ChainId, address};
 use serde::{Deserialize, Serialize};
 
+use super::settleable::Settleable;
+
 /// Whether a payment option can be chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -156,11 +158,40 @@ impl AddressFamily {
 pub enum TransferMethod {
     /// EIP-3009 `transferWithAuthorization`.
     Eip3009,
-    /// ERC-2612 `permit`, signed against the token's EIP-712 domain.
-    Erc2612Permit {
-        eip712_name: &'static str,
-        eip712_version: &'static str,
-    },
+    /// ERC-2612 `permit`.
+    Erc2612Permit,
+}
+
+impl TransferMethod {
+    /// The method as x402's `exact` scheme names it in a requirement's `extra`
+    /// (`assetTransferMethod`), which the facilitators' `/supported` kinds use too: an ERC-2612
+    /// token is moved through Permit2.
+    pub fn x402_name(self) -> &'static str {
+        match self {
+            Self::Eip3009 => "eip3009",
+            Self::Erc2612Permit => "permit2",
+        }
+    }
+}
+
+/// The EIP-712 domain a token's signatures (EIP-3009 and ERC-2612 alike) are made against. It
+/// can't be read from every token (several revert on `eip712Domain()`), so the catalog declares
+/// it, and the compiled policy carries it to gates so buyers can sign.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Eip712Domain {
+    pub name: &'static str,
+    pub version: &'static str,
+}
+
+/// How the platform reads wallets on a network: their balances and recent transfers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reader {
+    /// The Radius dashboard API (`dash_findTransactionsByAddress`) over the network's RPC.
+    Radius,
+    /// Alchemy's Transfers API, through an Alchemy endpoint for the network.
+    Alchemy,
+    /// Tempo's REST API (`api.tempo.xyz`), which serves both Tempo networks by chain ID.
+    TempoApi,
 }
 
 /// A chain payments settle on.
@@ -172,14 +203,18 @@ pub struct Network {
     pub address_family: AddressFamily,
     pub status: Status,
     /// The facilitator that verifies and settles payments on this network by default (the same
-    /// defaults radius-sdk 0.6 uses). None where there is no default, like Base: sellers name
-    /// their own.
+    /// defaults radius-sdk 0.6 uses). None where there is no default: sellers name their own, and
+    /// the network can't be chosen until one exists.
     pub facilitator: Option<&'static str>,
     /// The same network in the other mode (Radius testnet for Radius), where a project's accepted
     /// tokens move when it switches modes. Every network has one, so the two modes offer the
     /// same networks, and each network's tokens are the same on both; keep it that way when
     /// adding a network or a token.
     pub counterpart: Chain,
+    /// The block explorer, whose `/tx/{hash}` and `/address/{address}` pages transfers link to.
+    pub explorer: &'static str,
+    /// How wallets on it are read.
+    pub reader: Reader,
 }
 
 impl Network {
@@ -216,6 +251,7 @@ pub struct Asset {
     pub address: Address,
     pub decimals: u8,
     pub transfer_method: TransferMethod,
+    pub eip712: Eip712Domain,
     pub schemes: &'static [Scheme],
     pub status: Status,
 }
@@ -229,12 +265,29 @@ pub const RADIUS_TESTNET: Chain = Chain::from_named(NamedChain::RadiusTestnet);
 pub const RADIUS: Chain = Chain::from_named(NamedChain::Radius);
 pub const BASE_SEPOLIA: Chain = Chain::from_named(NamedChain::BaseSepolia);
 pub const BASE: Chain = Chain::from_named(NamedChain::Base);
+pub const TEMPO_MODERATO: Chain = Chain::from_named(NamedChain::TempoModerato);
+pub const TEMPO: Chain = Chain::from_named(NamedChain::Tempo);
 
 const EXACT: &[Scheme] = &[Scheme::Exact];
-/// EIP-712 domain of SBC on Base and Base Sepolia, per the Stable Coin Inc. facilitator docs.
-const SBC_PERMIT: TransferMethod = TransferMethod::Erc2612Permit {
-    eip712_name: "Stable Coin",
-    eip712_version: "1",
+/// EIP-712 domain of SBC on every network, per the Stable Coin Inc. facilitator docs.
+const SBC_DOMAIN: Eip712Domain = Eip712Domain {
+    name: "Stable Coin",
+    version: "1",
+};
+/// USDC's domain name differs between Base ("USD Coin") and Base Sepolia ("USDC"), per Circle.
+const USDC_BASE_DOMAIN: Eip712Domain = Eip712Domain {
+    name: "USD Coin",
+    version: "2",
+};
+const USDC_BASE_SEPOLIA_DOMAIN: Eip712Domain = Eip712Domain {
+    name: "USDC",
+    version: "2",
+};
+/// A TIP-20 token's EIP-2612 domain is its `name()` and version "1" (Tempo TIP-1004); OUSD is
+/// "OpenUSD" on both Tempo networks.
+const OUSD_DOMAIN: Eip712Domain = Eip712Domain {
+    name: "OpenUSD",
+    version: "1",
 };
 
 /// Every network, test networks first. Each network belongs to exactly one mode and has its
@@ -248,6 +301,8 @@ pub const NETWORKS: &[Network] = &[
         status: Status::Available,
         facilitator: Some("https://facilitator.testnet.radiustech.xyz"),
         counterpart: RADIUS,
+        explorer: "https://testnet.radiustech.xyz",
+        reader: Reader::Radius,
     },
     Network {
         chain: BASE_SEPOLIA,
@@ -255,8 +310,21 @@ pub const NETWORKS: &[Network] = &[
         mode: Mode::Test,
         address_family: AddressFamily::Evm,
         status: Status::Available,
-        facilitator: Some("https://x402.org/facilitator"),
+        facilitator: Some("https://facilitator.testnet.radiustech.xyz"),
         counterpart: BASE,
+        explorer: "https://sepolia.basescan.org",
+        reader: Reader::Alchemy,
+    },
+    Network {
+        chain: TEMPO_MODERATO,
+        label: "Tempo Moderato",
+        mode: Mode::Test,
+        address_family: AddressFamily::Evm,
+        status: Status::Available,
+        facilitator: Some("https://facilitator.testnet.radiustech.xyz"),
+        counterpart: TEMPO,
+        explorer: "https://explore.testnet.tempo.xyz",
+        reader: Reader::TempoApi,
     },
     Network {
         chain: RADIUS,
@@ -266,6 +334,8 @@ pub const NETWORKS: &[Network] = &[
         status: Status::Available,
         facilitator: Some("https://facilitator.radiustech.xyz"),
         counterpart: RADIUS_TESTNET,
+        explorer: "https://network.radiustech.xyz",
+        reader: Reader::Radius,
     },
     Network {
         chain: BASE,
@@ -273,13 +343,27 @@ pub const NETWORKS: &[Network] = &[
         mode: Mode::Production,
         address_family: AddressFamily::Evm,
         status: Status::Available,
-        facilitator: None,
+        facilitator: Some("https://facilitator.radiustech.xyz"),
         counterpart: BASE_SEPOLIA,
+        explorer: "https://basescan.org",
+        reader: Reader::Alchemy,
+    },
+    Network {
+        chain: TEMPO,
+        label: "Tempo",
+        mode: Mode::Production,
+        address_family: AddressFamily::Evm,
+        status: Status::Available,
+        facilitator: Some("https://facilitator.radiustech.xyz"),
+        counterpart: TEMPO_MODERATO,
+        explorer: "https://explore.tempo.xyz",
+        reader: Reader::TempoApi,
     },
 ];
 
 /// Every asset. Addresses and decimals come from the Stable Coin Inc. x402 facilitator docs and
-/// SBC token list, and Circle's USDC addresses; `tests/onchain_catalog.rs` checks them on-chain.
+/// SBC token list, Circle's USDC addresses and Tempo's token list (tokenlist.tempo.xyz);
+/// `tests/onchain_catalog.rs` checks them on-chain.
 pub const ASSETS: &[Asset] = &[
     Asset {
         chain: RADIUS_TESTNET,
@@ -288,6 +372,7 @@ pub const ASSETS: &[Asset] = &[
         address: address!("0x33ad9e4BD16B69B5BFdED37D8B5D9fF9aba014Fb"),
         decimals: 6,
         transfer_method: TransferMethod::Eip3009,
+        eip712: SBC_DOMAIN,
         schemes: EXACT,
         status: Status::Available,
     },
@@ -298,6 +383,7 @@ pub const ASSETS: &[Asset] = &[
         address: address!("0x036CbD53842c5426634e7929541eC2318f3dCF7e"),
         decimals: 6,
         transfer_method: TransferMethod::Eip3009,
+        eip712: USDC_BASE_SEPOLIA_DOMAIN,
         schemes: EXACT,
         status: Status::Available,
     },
@@ -307,7 +393,20 @@ pub const ASSETS: &[Asset] = &[
         label: "Stable Coin (SBC)",
         address: address!("0xf9FB20B8E097904f0aB7d12e9DbeE88f2dcd0F16"),
         decimals: 6,
-        transfer_method: SBC_PERMIT,
+        transfer_method: TransferMethod::Erc2612Permit,
+        eip712: SBC_DOMAIN,
+        schemes: EXACT,
+        status: Status::Available,
+    },
+    Asset {
+        chain: TEMPO_MODERATO,
+        symbol: "OUSD",
+        label: "OpenUSD (OUSD)",
+        // The same address on both Tempo networks. A TIP-20 precompile: EIP-2612 permit, no EIP-3009.
+        address: OUSD_ADDRESS,
+        decimals: 6,
+        transfer_method: TransferMethod::Erc2612Permit,
+        eip712: OUSD_DOMAIN,
         schemes: EXACT,
         status: Status::Available,
     },
@@ -318,6 +417,7 @@ pub const ASSETS: &[Asset] = &[
         address: address!("0x33ad9e4BD16B69B5BFdED37D8B5D9fF9aba014Fb"),
         decimals: 6,
         transfer_method: TransferMethod::Eip3009,
+        eip712: SBC_DOMAIN,
         schemes: EXACT,
         status: Status::Available,
     },
@@ -328,6 +428,7 @@ pub const ASSETS: &[Asset] = &[
         address: address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
         decimals: 6,
         transfer_method: TransferMethod::Eip3009,
+        eip712: USDC_BASE_DOMAIN,
         schemes: EXACT,
         status: Status::Available,
     },
@@ -338,11 +439,26 @@ pub const ASSETS: &[Asset] = &[
         address: address!("0xfdcC3dd6671eaB0709A4C0f3F53De9a333d80798"),
         // 18, unlike SBC on every other network.
         decimals: 18,
-        transfer_method: SBC_PERMIT,
+        transfer_method: TransferMethod::Erc2612Permit,
+        eip712: SBC_DOMAIN,
+        schemes: EXACT,
+        status: Status::Available,
+    },
+    Asset {
+        chain: TEMPO,
+        symbol: "OUSD",
+        label: "OpenUSD (OUSD)",
+        address: OUSD_ADDRESS,
+        decimals: 6,
+        transfer_method: TransferMethod::Erc2612Permit,
+        eip712: OUSD_DOMAIN,
         schemes: EXACT,
         status: Status::Available,
     },
 ];
+
+/// OUSD (OpenUSD), Tempo's recommended stablecoin, at the same address on Tempo and Moderato.
+const OUSD_ADDRESS: Address = address!("0x20c0000000000000000000006a37da5c996874be");
 
 // Prices have six decimal places, so every token needs at least six (see `micros_to_atomic`).
 const _: () = {
@@ -371,18 +487,75 @@ pub fn networks(mode: Mode) -> impl Iterator<Item = &'static Network> {
     NETWORKS.iter().filter(move |network| network.mode == mode)
 }
 
-/// The settings a new project starts with, and that a mode switch falls back to: the first
-/// available network of the mode and its first available asset and scheme.
-pub fn default_for(mode: Mode) -> (&'static Network, &'static Asset, Scheme) {
-    let network = networks(mode)
-        .find(|network| network.status == Status::Available)
-        .expect("every mode has an available network");
-    let asset = network
-        .assets()
-        .find(|asset| asset.status == Status::Available)
-        .expect("every available network has an available asset");
-    let scheme = asset.schemes[0];
-    (network, asset, scheme)
+/// The settings a new project starts with, and that a mode switch falls back to: the first of
+/// [`defaults_for`].
+pub fn default_for(
+    mode: Mode,
+    settleable: &Settleable,
+) -> (&'static Network, &'static Asset, Scheme) {
+    defaults_for(mode, settleable)
+        .into_iter()
+        .next()
+        .expect("every mode has a default token")
+}
+
+/// What a project accepts until it chooses: every available network of the mode with each of its
+/// available assets (and the asset's first scheme its facilitator settles), in catalog order. A
+/// token whose facilitator doesn't settle it, or whose network has no facilitator, is left out
+/// like one that isn't available ([`Settleable::settles`]). The first
+/// entry is [`default_for`]'s.
+pub fn defaults_for(
+    mode: Mode,
+    settleable: &Settleable,
+) -> Vec<(&'static Network, &'static Asset, Scheme)> {
+    let defaults = |settleable: &Settleable| -> Vec<_> {
+        networks(mode)
+            .flat_map(|network| {
+                network.assets().filter_map(move |asset| {
+                    asset
+                        .schemes
+                        .iter()
+                        .find(|scheme| settleable.settles(network, asset, **scheme))
+                        .map(|scheme| (network, asset, *scheme))
+                })
+            })
+            .collect()
+    };
+    let settled = defaults(settleable);
+    if settled.is_empty() {
+        // The mode's facilitators report nothing of the catalog: an outage or a misconfiguration,
+        // which the facilitators answer for at payment time. A policy must still compile, so the
+        // catalog alone decides.
+        return defaults(&Settleable::unknown());
+    }
+    settled
+}
+
+/// What [`defaults_for`] gives each mode, as text: one line per option with exactly the fields a
+/// compiled charge copies from the catalog (scheme, network, asset address, decimals and
+/// facilitator), modes and options in catalog order. Equal text means a policy that lists no
+/// tokens compiles to the same `accepts`. The platform hashes it into `catalog_version` to find
+/// the policies compiled before the defaults changed, so keep it deterministic and add a field
+/// here when the compiler starts copying another one from the catalog.
+///
+/// It describes the catalog alone ([`Settleable::unknown`]), not what the facilitators settle
+/// right now, so it changes only with a release.
+pub fn defaults_manifest() -> String {
+    let catalog_alone = Settleable::unknown();
+    let mut manifest = String::new();
+    for mode in Mode::ALL {
+        for (network, asset, scheme) in defaults_for(mode, &catalog_alone) {
+            manifest.push_str(&format!(
+                "{mode} {scheme} {network} {asset:#x} {decimals} {facilitator}\n",
+                scheme = scheme.as_str(),
+                network = network.caip2(),
+                asset = asset.address,
+                decimals = asset.decimals,
+                facilitator = network.facilitator.unwrap_or("-"),
+            ));
+        }
+    }
+    manifest
 }
 
 impl fmt::Display for Mode {
@@ -414,10 +587,33 @@ mod tests {
     }
 
     #[test]
+    fn the_defaults_manifest_lists_every_default_option_by_mode() {
+        let manifest = defaults_manifest();
+        let lines: Vec<_> = manifest.lines().collect();
+        let count = |mode| defaults_for(mode, &Settleable::unknown()).len();
+        assert_eq!(lines.len(), count(Mode::Test) + count(Mode::Production));
+        assert_eq!(
+            lines[0],
+            "test exact eip155:72344 0x33ad9e4bd16b69b5bfded37d8b5d9ff9aba014fb 6 \
+             https://facilitator.testnet.radiustech.xyz"
+        );
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .starts_with("production exact eip155:8453 ")
+        );
+        assert_eq!(manifest, defaults_manifest());
+    }
+
+    #[test]
     fn lists_the_mvp_options_by_mode() {
         let labels = |mode| networks(mode).map(|n| n.label).collect::<Vec<_>>();
-        assert_eq!(labels(Mode::Test), ["Radius testnet", "Base Sepolia"]);
-        assert_eq!(labels(Mode::Production), ["Radius", "Base"]);
+        assert_eq!(
+            labels(Mode::Test),
+            ["Radius testnet", "Base Sepolia", "Tempo Moderato"]
+        );
+        assert_eq!(labels(Mode::Production), ["Radius", "Base", "Tempo"]);
 
         let symbols = |chain: Chain| {
             NETWORKS
@@ -432,6 +628,8 @@ mod tests {
         assert_eq!(symbols(BASE_SEPOLIA), ["USDC", "SBC"]);
         assert_eq!(symbols(RADIUS), ["SBC"]);
         assert_eq!(symbols(BASE), ["USDC", "SBC"]);
+        assert_eq!(symbols(TEMPO), ["OUSD"]);
+        assert_eq!(symbols(TEMPO_MODERATO), ["OUSD"]);
         assert!(NETWORKS.iter().all(|n| n.status == Status::Available));
         assert!(ASSETS.iter().all(|a| a.status == Status::Available));
     }
@@ -479,13 +677,95 @@ mod tests {
         assert_eq!(sbc(BASE).decimals, 18);
         assert_eq!(sbc(BASE_SEPOLIA).decimals, 6);
         assert_eq!(sbc(RADIUS).decimals, 6);
-        assert!(matches!(
-            sbc(BASE).transfer_method,
-            TransferMethod::Erc2612Permit {
-                eip712_name: "Stable Coin",
-                ..
+        assert_eq!(sbc(BASE).transfer_method, TransferMethod::Erc2612Permit);
+        assert_eq!(sbc(BASE).eip712, SBC_DOMAIN);
+    }
+
+    /// Circle's domain name differs between the networks; a swap would compile and fail every
+    /// signature.
+    #[test]
+    fn usdc_domains_depend_on_the_network() {
+        let usdc = |chain| {
+            ASSETS
+                .iter()
+                .find(|a| a.chain == chain && a.symbol == "USDC")
+                .unwrap()
+        };
+        assert_eq!(usdc(BASE).eip712.name, "USD Coin");
+        assert_eq!(usdc(BASE_SEPOLIA).eip712.name, "USDC");
+        assert_eq!(usdc(BASE).eip712.version, "2");
+        assert_eq!(usdc(BASE_SEPOLIA).eip712.version, "2");
+        assert_eq!(usdc(BASE).transfer_method.x402_name(), "eip3009");
+        assert_eq!(sbc_on(BASE).transfer_method.x402_name(), "permit2");
+    }
+
+    /// Tempo's tokens are precompiles with EIP-2612 permit and no EIP-3009; OUSD keeps one
+    /// address and domain on both networks, and both are read through Tempo's API.
+    #[test]
+    fn tempo_lists_ousd_by_permit_on_both_networks() {
+        for chain in [TEMPO, TEMPO_MODERATO] {
+            let network = NETWORKS.iter().find(|n| n.chain == chain).unwrap();
+            assert_eq!(network.reader, Reader::TempoApi, "{}", network.label);
+            let ousd = network.assets().next().unwrap();
+            assert_eq!(ousd.symbol, "OUSD");
+            assert_eq!(ousd.address, OUSD_ADDRESS);
+            assert_eq!(ousd.transfer_method, TransferMethod::Erc2612Permit);
+            assert_eq!(ousd.eip712, OUSD_DOMAIN);
+        }
+        assert_eq!(TEMPO, Chain::from_id(4217));
+        assert_eq!(TEMPO_MODERATO, Chain::from_id(42431));
+        assert_eq!(network("eip155:42431").unwrap().counterpart().chain, TEMPO);
+    }
+
+    fn sbc_on(chain: alloy_chains::Chain) -> &'static Asset {
+        ASSETS
+            .iter()
+            .find(|a| a.chain == chain && a.symbol == "SBC")
+            .unwrap()
+    }
+
+    #[test]
+    fn every_network_is_complete() {
+        for network in NETWORKS {
+            let counterpart = network.counterpart();
+            assert_ne!(counterpart.mode, network.mode, "{}", network.label);
+            assert_eq!(counterpart.counterpart, network.chain, "{}", network.label);
+            let symbols = |network: &Network| {
+                let mut symbols: Vec<_> = network.assets().map(|asset| asset.symbol).collect();
+                symbols.sort_unstable();
+                symbols
+            };
+            assert_eq!(symbols(network), symbols(counterpart), "{}", network.label);
+            assert!(network.assets().next().is_some(), "{}", network.label);
+            assert!(
+                network.explorer.starts_with("https://") && !network.explorer.ends_with('/'),
+                "{}",
+                network.label
+            );
+            assert!(
+                network.status != Status::Available || network.facilitator.is_some(),
+                "{} is available without a facilitator",
+                network.label
+            );
+            for asset in network.assets() {
+                assert!(
+                    !asset.schemes.is_empty(),
+                    "{} on {}",
+                    asset.symbol,
+                    network.label
+                );
+                assert!(
+                    !asset.eip712.name.is_empty(),
+                    "{} on {}",
+                    asset.symbol,
+                    network.label
+                );
             }
-        ));
+        }
+        let mut ids: Vec<_> = NETWORKS.iter().map(Network::caip2).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), NETWORKS.len());
     }
 
     #[test]
@@ -501,13 +781,50 @@ mod tests {
 
     #[test]
     fn defaults_to_the_first_available_entries() {
-        let (network, asset, scheme) = default_for(Mode::Test);
+        let (network, asset, scheme) = default_for(Mode::Test, &Settleable::unknown());
         assert_eq!(
             (network.label, asset.symbol, scheme),
             ("Radius testnet", "SBC", Scheme::Exact)
         );
-        let (network, asset, _) = default_for(Mode::Production);
+        let (network, asset, _) = default_for(Mode::Production, &Settleable::unknown());
         assert_eq!((network.label, asset.symbol), ("Radius", "SBC"));
+    }
+
+    #[test]
+    fn a_mode_accepts_every_available_token_until_it_chooses() {
+        let labels = |mode| {
+            defaults_for(mode, &Settleable::unknown())
+                .into_iter()
+                .map(|(network, asset, scheme)| (network.label, asset.symbol, scheme))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels(Mode::Test),
+            [
+                ("Radius testnet", "SBC", Scheme::Exact),
+                ("Base Sepolia", "USDC", Scheme::Exact),
+                ("Base Sepolia", "SBC", Scheme::Exact),
+                ("Tempo Moderato", "OUSD", Scheme::Exact),
+            ]
+        );
+        assert_eq!(
+            labels(Mode::Production),
+            [
+                ("Radius", "SBC", Scheme::Exact),
+                ("Base", "USDC", Scheme::Exact),
+                ("Base", "SBC", Scheme::Exact),
+                ("Tempo", "OUSD", Scheme::Exact),
+            ]
+        );
+        // The first is the single default a failed switch falls back to.
+        for mode in Mode::ALL {
+            let (network, asset, scheme) = default_for(mode, &Settleable::unknown());
+            let first = defaults_for(mode, &Settleable::unknown())[0];
+            assert_eq!(
+                (network.chain, asset.address, scheme),
+                (first.0.chain, first.1.address, first.2)
+            );
+        }
     }
 
     #[test]
@@ -520,9 +837,17 @@ mod tests {
                     "Radius testnet",
                     Some("https://facilitator.testnet.radiustech.xyz")
                 ),
-                ("Base Sepolia", Some("https://x402.org/facilitator")),
+                (
+                    "Base Sepolia",
+                    Some("https://facilitator.testnet.radiustech.xyz")
+                ),
+                (
+                    "Tempo Moderato",
+                    Some("https://facilitator.testnet.radiustech.xyz")
+                ),
                 ("Radius", Some("https://facilitator.radiustech.xyz")),
-                ("Base", None),
+                ("Base", Some("https://facilitator.radiustech.xyz")),
+                ("Tempo", Some("https://facilitator.radiustech.xyz")),
             ]
         );
     }

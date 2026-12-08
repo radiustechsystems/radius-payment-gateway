@@ -23,6 +23,8 @@ pub struct Poller {
     facilitators: Arc<FacilitatorClient>,
     interval: Duration,
     project_id: Uuid,
+    /// Whether the gateway verifies callers' keys (`--auth-url`), for validation's warnings.
+    identifies: bool,
 }
 
 /// What one poll did.
@@ -40,6 +42,7 @@ impl Poller {
         facilitators: Arc<FacilitatorClient>,
         interval: Duration,
         project_id: Uuid,
+        identifies: bool,
     ) -> Self {
         Self {
             client,
@@ -47,6 +50,7 @@ impl Poller {
             facilitators,
             interval,
             project_id,
+            identifies,
         }
     }
 
@@ -115,7 +119,8 @@ impl Poller {
         let Fetched::Document { body, etag } = fetched else {
             return Ok(Polled::NotModified);
         };
-        let validated = validate(&body, self.project_id).map_err(|error| error.to_string())?;
+        let validated =
+            validate(&body, self.project_id, self.identifies).map_err(|error| error.to_string())?;
         for warning in &validated.warnings {
             tracing::warn!(warning, "policy loaded with a warning");
         }

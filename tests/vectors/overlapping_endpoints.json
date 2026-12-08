@@ -41,7 +41,8 @@
               "decimals": 6,
               "amount": "10000",
               "pay_to": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
-              "facilitator": "https://facilitator.radiustech.xyz"
+              "facilitator": "https://facilitator.radiustech.xyz",
+              "extra": { "name": "Stable Coin", "version": "1", "assetTransferMethod": "eip3009" }
             }
           ]
         }
@@ -68,7 +69,8 @@
               "decimals": 6,
               "amount": "50000",
               "pay_to": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
-              "facilitator": "https://facilitator.radiustech.xyz"
+              "facilitator": "https://facilitator.radiustech.xyz",
+              "extra": { "name": "Stable Coin", "version": "1", "assetTransferMethod": "eip3009" }
             }
           ]
         }
@@ -95,7 +97,8 @@
               "decimals": 6,
               "amount": "500",
               "pay_to": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
-              "facilitator": "https://facilitator.radiustech.xyz"
+              "facilitator": "https://facilitator.radiustech.xyz",
+              "extra": { "name": "Stable Coin", "version": "1", "assetTransferMethod": "eip3009" }
             }
           ]
         }
@@ -136,7 +139,8 @@
               "decimals": 6,
               "amount": "1000",
               "pay_to": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
-              "facilitator": "https://facilitator.radiustech.xyz"
+              "facilitator": "https://facilitator.radiustech.xyz",
+              "extra": { "name": "Stable Coin", "version": "1", "assetTransferMethod": "eip3009" }
             }
           ]
         }
@@ -177,7 +181,8 @@
               "decimals": 6,
               "amount": "3000",
               "pay_to": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
-              "facilitator": "https://facilitator.radiustech.xyz"
+              "facilitator": "https://facilitator.radiustech.xyz",
+              "extra": { "name": "Stable Coin", "version": "1", "assetTransferMethod": "eip3009" }
             }
           ]
         }
@@ -204,7 +209,8 @@
               "decimals": 6,
               "amount": "100",
               "pay_to": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
-              "facilitator": "https://facilitator.radiustech.xyz"
+              "facilitator": "https://facilitator.radiustech.xyz",
+              "extra": { "name": "Stable Coin", "version": "1", "assetTransferMethod": "eip3009" }
             }
           ]
         }
@@ -231,7 +237,8 @@
               "decimals": 6,
               "amount": "2000",
               "pay_to": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
-              "facilitator": "https://facilitator.radiustech.xyz"
+              "facilitator": "https://facilitator.radiustech.xyz",
+              "extra": { "name": "Stable Coin", "version": "1", "assetTransferMethod": "eip3009" }
             }
           ]
         }
@@ -260,7 +267,8 @@
               "decimals": 6,
               "amount": "100",
               "pay_to": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
-              "facilitator": "https://facilitator.radiustech.xyz"
+              "facilitator": "https://facilitator.radiustech.xyz",
+              "extra": { "name": "Stable Coin", "version": "1", "assetTransferMethod": "eip3009" }
             }
           ]
         }
@@ -287,7 +295,8 @@
               "decimals": 6,
               "amount": "2000",
               "pay_to": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
-              "facilitator": "https://facilitator.radiustech.xyz"
+              "facilitator": "https://facilitator.radiustech.xyz",
+              "extra": { "name": "Stable Coin", "version": "1", "assetTransferMethod": "eip3009" }
             }
           ]
         }
@@ -314,7 +323,8 @@
               "decimals": 6,
               "amount": "500",
               "pay_to": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
-              "facilitator": "https://facilitator.radiustech.xyz"
+              "facilitator": "https://facilitator.radiustech.xyz",
+              "extra": { "name": "Stable Coin", "version": "1", "assetTransferMethod": "eip3009" }
             }
           ]
         }
@@ -355,7 +365,8 @@
               "decimals": 6,
               "amount": "1000",
               "pay_to": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
-              "facilitator": "https://facilitator.radiustech.xyz"
+              "facilitator": "https://facilitator.radiustech.xyz",
+              "extra": { "name": "Stable Coin", "version": "1", "assetTransferMethod": "eip3009" }
             }
           ]
         }
@@ -396,7 +407,8 @@
               "decimals": 6,
               "amount": "10000",
               "pay_to": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
-              "facilitator": "https://facilitator.radiustech.xyz"
+              "facilitator": "https://facilitator.radiustech.xyz",
+              "extra": { "name": "Stable Coin", "version": "1", "assetTransferMethod": "eip3009" }
             }
           ]
         }
@@ -423,7 +435,8 @@
               "decimals": 6,
               "amount": "50000",
               "pay_to": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
-              "facilitator": "https://facilitator.radiustech.xyz"
+              "facilitator": "https://facilitator.radiustech.xyz",
+              "extra": { "name": "Stable Coin", "version": "1", "assetTransferMethod": "eip3009" }
             }
           ]
         }
@@ -450,7 +463,8 @@
               "decimals": 6,
               "amount": "50000",
               "pay_to": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
-              "facilitator": "https://facilitator.radiustech.xyz"
+              "facilitator": "https://facilitator.radiustech.xyz",
+              "extra": { "name": "Stable Coin", "version": "1", "assetTransferMethod": "eip3009" }
             }
           ]
         }
@@ -477,7 +491,8 @@
               "decimals": 6,
               "amount": "50000",
               "pay_to": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
-              "facilitator": "https://facilitator.radiustech.xyz"
+              "facilitator": "https://facilitator.radiustech.xyz",
+              "extra": { "name": "Stable Coin", "version": "1", "assetTransferMethod": "eip3009" }
             }
           ]
         }
@@ -518,7 +533,8 @@
               "decimals": 6,
               "amount": "3000",
               "pay_to": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
-              "facilitator": "https://facilitator.radiustech.xyz"
+              "facilitator": "https://facilitator.radiustech.xyz",
+              "extra": { "name": "Stable Coin", "version": "1", "assetTransferMethod": "eip3009" }
             }
           ]
         }

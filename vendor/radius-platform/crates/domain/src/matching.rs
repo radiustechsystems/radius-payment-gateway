@@ -333,14 +333,19 @@ pub fn cmp_specificity(
     (methods_a, path_a): (&MethodMatch, &PathPattern),
     (methods_b, path_b): (&MethodMatch, &PathPattern),
 ) -> Ordering {
-    specificity_key(path_a)
-        .cmp(&specificity_key(path_b))
-        .then_with(|| match (methods_a, methods_b) {
-            (MethodMatch::Only(a), MethodMatch::Only(b)) => a.cmp(b),
-            (MethodMatch::Only(_), MethodMatch::Any) => Ordering::Less,
-            (MethodMatch::Any, MethodMatch::Only(_)) => Ordering::Greater,
-            (MethodMatch::Any, MethodMatch::Any) => Ordering::Equal,
-        })
+    cmp_path_specificity(path_a, path_b).then_with(|| match (methods_a, methods_b) {
+        (MethodMatch::Only(a), MethodMatch::Only(b)) => a.cmp(b),
+        (MethodMatch::Only(_), MethodMatch::Any) => Ordering::Less,
+        (MethodMatch::Any, MethodMatch::Only(_)) => Ordering::Greater,
+        (MethodMatch::Any, MethodMatch::Any) => Ordering::Equal,
+    })
+}
+
+/// The path part of [`cmp_specificity`], for choosing between routes when the method isn't
+/// known (a paid URL). [`Ordering::Equal`] means the paths are as specific as each other, which
+/// for two patterns one path matches means they're the same pattern up to parameter names.
+pub fn cmp_path_specificity(a: &PathPattern, b: &PathPattern) -> Ordering {
+    specificity_key(a).cmp(&specificity_key(b))
 }
 
 /// Each segment's rank (literal 0, `:name` 1, the end of the path 2, `*` 3) with its literal
